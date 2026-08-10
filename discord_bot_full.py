@@ -1,0 +1,9993 @@
+from __future__ import annotations
+
+import asyncio
+import aiohttp
+import base64
+import binascii
+import collections
+import csv
+import gzip
+import hashlib
+import io
+import json
+import logging
+import math
+import mimetypes
+import os
+import platform
+import random
+import re
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import struct
+import tempfile
+import threading
+import time
+import traceback
+import urllib.parse
+import urllib.request
+import uuid as uuid_module
+import zipfile
+import zlib
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Optional
+from zoneinfo import ZoneInfo
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+# Required third-party dependency for the persistent async DB.
+try:
+    import aiosqlite
+except ImportError as exc:  # fail clearly: scheduler/settings depend on it
+    raise RuntimeError("Missing required package: aiosqlite. Install with: pip install -U aiosqlite") from exc
+
+# .env is optional but strongly recommended.
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    load_dotenv = None
+
+# Modern cryptography is optional. Commands report a clean error if unavailable.
+try:
+    from cryptography.exceptions import InvalidSignature, InvalidTag
+    from cryptography.hazmat.primitives import hashes, hmac, serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa, x25519
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+    CRYPTOGRAPHY_AVAILABLE = True
+except ImportError:
+    CRYPTOGRAPHY_AVAILABLE = False
+    InvalidSignature = InvalidTag = Exception
+    hashes = hmac = serialization = None
+    ed25519 = padding = rsa = x25519 = None
+    AESGCM = ChaCha20Poly1305 = HKDF = Scrypt = None
+
+# QR/image dependencies are optional.
+try:
+    import cv2
+    import numpy as np
+    QR_DECODE_AVAILABLE = True
+except ImportError:
+    cv2 = np = None
+    QR_DECODE_AVAILABLE = False
+
+try:
+    import qrcode
+    from qrcode.exceptions import DataOverflowError
+    QR_ENCODE_AVAILABLE = True
+except ImportError:
+    qrcode = None
+    DataOverflowError = Exception
+    QR_ENCODE_AVAILABLE = False
+
+try:
+    from PIL import ExifTags, Image
+    PIL_AVAILABLE = True
+except ImportError:
+    ExifTags = Image = None
+    PIL_AVAILABLE = False
+
+# File-inspection dependencies are optional.
+try:
+    from pypdf import PdfReader
+    PYPDF_AVAILABLE = True
+except ImportError:
+    PdfReader = None
+    PYPDF_AVAILABLE = False
+
+try:
+    from docx import Document
+    DOCX_AVAILABLE = True
+except ImportError:
+    Document = None
+    DOCX_AVAILABLE = False
+
+try:
+    from openpyxl import load_workbook
+    OPENPYXL_AVAILABLE = True
+except ImportError:
+    load_workbook = None
+    OPENPYXL_AVAILABLE = False
+
+try:
+    from pptx import Presentation
+    PPTX_AVAILABLE = True
+except ImportError:
+    Presentation = None
+    PPTX_AVAILABLE = False
+
+try:
+    import pefile
+    PEFILE_AVAILABLE = True
+except ImportError:
+    pefile = None
+    PEFILE_AVAILABLE = False
+
+try:
+    from elftools.elf.elffile import ELFFile
+    ELFTOOLS_AVAILABLE = True
+except ImportError:
+    ELFFile = None
+    ELFTOOLS_AVAILABLE = False
+
+try:
+    import mutagen
+    MUTAGEN_AVAILABLE = True
+except ImportError:
+    mutagen = None
+    MUTAGEN_AVAILABLE = False
+
+try:
+    from fontTools.ttLib import TTFont
+    FONTTOOLS_AVAILABLE = True
+except ImportError:
+    TTFont = None
+    FONTTOOLS_AVAILABLE = False
+
+try:
+    from scapy.layers.dns import DNS, DNSQR
+    from scapy.layers.inet import IP, TCP, UDP
+    from scapy.layers.inet6 import IPv6
+    from scapy.utils import PcapReader
+    SCAPY_AVAILABLE = True
+except ImportError:
+    DNS = DNSQR = IP = TCP = UDP = IPv6 = PcapReader = None
+    SCAPY_AVAILABLE = False
+
+try:
+    from androguard.core.apk import APK
+    ANDROGUARD_AVAILABLE = True
+except ImportError:
+    try:
+        from androguard.core.bytecodes.apk import APK  # older releases
+        ANDROGUARD_AVAILABLE = True
+    except ImportError:
+        APK = None
+        ANDROGUARD_AVAILABLE = False
+
+try:
+    import nacl  # required by discord.py voice support
+    PYNACL_AVAILABLE = True
+except ImportError:
+    nacl = None
+    PYNACL_AVAILABLE = False
+
+# discord.py 2.7+ voice also requires the DAVE implementation.
+try:
+    import davey  # type: ignore
+    DAVEY_AVAILABLE = True
+except ImportError:
+    davey = None
+    DAVEY_AVAILABLE = False
+
+
+# ============================================================
+# PATHS / ENVIRONMENT / LOGGING
+# ============================================================
+
+SCRIPT_DIRECTORY = Path(__file__).resolve().parent
+BOT_START_TIME = time.time()
+DATABASE = str(SCRIPT_DIRECTORY / "bot.db")
+
+if load_dotenv is not None:
+    load_dotenv(SCRIPT_DIRECTORY / ".env")
+
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
+
+DEV_IDS = {
+    int(value.strip())
+    for value in os.getenv("BOT_DEV_IDS", "").split(",")
+    if value.strip().isdigit()
+}
+BOT_DEV_PIN = os.getenv("BOT_DEV_PIN", "")
+
+logging.basicConfig(
+    level=getattr(logging, os.getenv("BOT_LOG_LEVEL", "INFO").upper(), logging.INFO),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger("multi_tool_discord_bot")
+
+
+# ============================================================
+# CONSTANTS / LIMITS
+# ============================================================
+
+ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+ALPHABET25 = "ABCDEFGHIKLMNOPQRSTUVWXYZ"
+ALPHABET36 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+TRIFID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ+"
+
+MAX_GENERAL_INPUT = 50 * 1024 * 1024
+FILE_INSPECT_MAX = 25 * 1024 * 1024
+MAX_ZIP_ENTRIES = 5000
+MAX_ZIP_TOTAL = 100 * 1024 * 1024
+MAX_ZIP_MEMBER = 25 * 1024 * 1024
+MAX_ZIP_RATIO = 200
+MAX_EXTRACTED_OBJECTS = 1000
+MAX_EXTRACTED_TOTAL = 100 * 1024 * 1024
+MAX_SINGLE_EMBEDDED = 25 * 1024 * 1024
+MAX_BINARY_STRINGS = 10000
+MAX_SQLITE_BLOB = 1024 * 1024
+SQLITE_MAX_ROWS_PER_TABLE = 10000
+MAX_PCAP_PACKETS = 100000
+MAX_PCAP_PACKET_DETAILS = 5000
+MAX_QR_DECOMPRESSED = 25 * 1024 * 1024
+MAX_QR_IMAGE_PIXELS = 30_000_000
+MAX_GZIP_DECOMPRESSED = 50 * 1024 * 1024
+MAX_BASE64_DECODED = 50 * 1024 * 1024
+MAX_SCHEDULE_SECONDS = 10 * 365 * 24 * 60 * 60
+QR_PART_SIZE = 1900
+QR_MAX_ZIP_BYTES = 50 * 1024 * 1024
+QR_FILE_PREFIX = "QRF1"
+QR_PART_PREFIX = "QRP1"
+QR_ENCRYPT_PREFIX = "QRE1"
+
+SOUND_EXTENSIONS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus", ".webm"}
+MAX_SOUND_FILE_BYTES = 256 * 1024 * 1024
+SOUND_SHORTCUTS_DIRECTORY = SCRIPT_DIRECTORY / "mp3shortcuts"
+MAX_SOUND_CATALOG_FILES = 5000
+MAX_SOUND_SCAN_DEPTH = 8
+MAX_SOUND_SHORTCUTS = 500
+SOUND_CATALOG_TTL = 15.0
+
+# Voice connections use a separate Discord media connection and UDP transport.
+# Keep these configurable because some networks complete the handshake slowly.
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)).strip())
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(value, maximum))
+
+
+VOICE_CONNECT_TIMEOUT = _env_int("VOICE_CONNECT_TIMEOUT", 45, 10, 90)
+VOICE_CONNECT_RETRIES = _env_int("VOICE_CONNECT_RETRIES", 2, 1, 4)
+
+ACTION_CHOICES = [
+    app_commands.Choice(name="Encrypt", value="encrypt"),
+    app_commands.Choice(name="Decrypt", value="decrypt"),
+]
+
+# Safe built-in defaults for classical cipher commands.  Discord application
+# command parameters with Python defaults are optional, so users can run a
+# cipher with only the text (or, for demonstrations, with no arguments at all).
+DEFAULT_ENCRYPT_ACTION = ACTION_CHOICES[0]
+DEFAULT_QUAGMIRE_VARIANT = app_commands.Choice(name="Quagmire I", value="I")
+DEFAULT_PURPLE_SIZE = app_commands.Choice(name="Sixes switch", value=6)
+DEFAULT_CIPHER_TEXT = "HELLO WORLD"
+DEFAULT_SUBSTITUTION_ALPHABET = "QWERTYUIOPASDFGHJKLZXCVBNM"
+DEFAULT_ALBERTI_ALPHABET = "PHQGIUMEAYLNOFDXJKRCVSTZWB"
+DEFAULT_DEMO_DISKS = "|".join(ALPHABET[n:] + ALPHABET[:n] for n in range(25))
+DEFAULT_TYPEX_ROTORS = "|".join(ALPHABET[n:] + ALPHABET[:n] for n in (1, 3, 5, 7, 9))
+DEFAULT_SIGABA_CIPHER_ROTORS = "|".join(ALPHABET[n:] + ALPHABET[:n] for n in (1, 5, 9, 13, 17))
+DEFAULT_SIGABA_CONTROL_ROTORS = "|".join(ALPHABET[n:] + ALPHABET[:n] for n in (2, 6, 10, 14, 18))
+DEFAULT_SIGABA_INDEX_ROTORS = "|".join("0123456789"[n:] + "0123456789"[:n] for n in (1, 3, 5, 7, 9))
+DEFAULT_SIGABA_BUNDLES = "01234567890123456789012345"
+DEFAULT_HOMOPHONIC_KEY = ";".join(f"{chr(65+i)}={i+1:02d}" for i in range(26))
+DEFAULT_GRANDPRE_GRID = (ALPHABET * 4)[:100]
+
+def _demo_switch_table(base: str, step: int = 1) -> str:
+    rows = []
+    for position in range(25):
+        offset = (position * step) % len(base)
+        rows.append(base[offset:] + base[:offset])
+    return "/".join(rows)
+
+DEFAULT_PURPLE_SIX_TABLE = _demo_switch_table("ABCDEF", 1)
+DEFAULT_PURPLE_TWENTY_1 = _demo_switch_table("ABCDEFGHIJKLMNOPQRST", 1)
+DEFAULT_PURPLE_TWENTY_2 = _demo_switch_table("ABCDEFGHIJKLMNOPQRST", 3)
+DEFAULT_PURPLE_TWENTY_3 = _demo_switch_table("ABCDEFGHIJKLMNOPQRST", 7)
+
+
+# ============================================================
+# GENERAL HELPERS
+# ============================================================
+
+def is_bot_developer(user_id: int) -> bool:
+    return user_id in DEV_IDS
+
+
+def safe_filename(name: str) -> str:
+    name = os.path.basename(str(name)).replace("\x00", "")
+    if not name:
+        return "file.bin"
+    name = re.sub(r"[<>:\"/\\|?*\x00-\x1f]", "_", name)
+    if len(name) > 180:
+        stem, ext = os.path.splitext(name)
+        name = stem[:150] + ext[:30]
+    return name
+
+
+def safe_embedded_path(name: str) -> str:
+    name = str(name).replace("\\", "/")
+    parts: list[str] = []
+    for part in name.split("/"):
+        part = part.strip()
+        if not part or part in {".", ".."}:
+            continue
+        part = re.sub(r"[^A-Za-z0-9._()\- ]", "_", part)
+        parts.append(part[:150])
+    return "/".join(parts) or "unnamed.bin"
+
+
+def is_ascii_letter(char: str) -> bool:
+    return len(char) == 1 and "A" <= char.upper() <= "Z"
+
+
+def letters_only(text: str) -> str:
+    return "".join(c.upper() for c in str(text) if "A" <= c.upper() <= "Z")
+
+
+def shift_char(char: str, shift: int) -> str:
+    if not is_ascii_letter(char):
+        return char
+    out = chr((ord(char.upper()) - 65 + shift) % 26 + 65)
+    return out.lower() if char.islower() else out
+
+
+def keyed_alphabet(alphabet: str, key: str) -> str:
+    alphabet = "".join(dict.fromkeys(alphabet.upper()))
+    result: list[str] = []
+    for char in str(key).upper() + alphabet:
+        if char in alphabet and char not in result:
+            result.append(char)
+    if len(result) != len(alphabet):
+        raise ValueError("Could not construct keyed alphabet.")
+    return "".join(result)
+
+
+def keyed_square25(key: str) -> str:
+    return keyed_alphabet(ALPHABET25, letters_only(key).replace("J", "I"))
+
+
+def column_order(key: str) -> list[int]:
+    clean = letters_only(key)
+    if not clean:
+        raise ValueError("Key must contain at least one A-Z letter.")
+    return sorted(range(len(clean)), key=lambda i: (clean[i], i))
+
+
+def mod_inverse(value: int, modulus: int) -> int:
+    value %= modulus
+    if math.gcd(value, modulus) != 1:
+        raise ValueError(f"{value} has no inverse modulo {modulus}.")
+    return pow(value, -1, modulus)
+
+
+def b64e(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def b64d(value: str) -> bytes:
+    value = re.sub(r"\s+", "", value)
+    if not value:
+        raise ValueError("Empty Base64 value.")
+    value += "=" * ((4 - len(value) % 4) % 4)
+    try:
+        return base64.b64decode(value.encode("ascii"), altchars=b"-_", validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
+        raise ValueError("Invalid Base64 value.") from exc
+
+
+def strict_base64_decode(data: bytes, maximum: int = MAX_BASE64_DECODED) -> bytes:
+    cleaned = re.sub(rb"\s+", b"", data)
+    if not cleaned:
+        raise ValueError("Base64 input is empty.")
+    # Reject obviously oversized output before allocating it.  The decoded
+    # length can be at most roughly 3/4 of the encoded length.
+    if ((len(cleaned) + 3) // 4) * 3 > maximum + 2:
+        raise ValueError("Decoded Base64 output would be too large.")
+    try:
+        decoded = base64.b64decode(cleaned, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise ValueError("Invalid Base64 data.") from exc
+    if len(decoded) > maximum:
+        raise ValueError("Decoded Base64 output is too large.")
+    return decoded
+
+
+def safe_gzip_decompress(data: bytes, maximum: int = MAX_GZIP_DECOMPRESSED) -> bytes:
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as stream:
+            result = stream.read(maximum + 1)
+            if len(result) > maximum:
+                raise ValueError("Decompressed gzip output is too large.")
+            # If exactly the limit was read, probe one more byte so a stream
+            # that is larger than the limit cannot slip through.
+            if len(result) == maximum and stream.read(1):
+                raise ValueError("Decompressed gzip output is too large.")
+            return result
+    except (OSError, EOFError) as exc:
+        raise ValueError("Invalid or incomplete gzip data.") from exc
+
+
+def safe_zlib_decompress(compressed: bytes, maximum: int = MAX_QR_DECOMPRESSED) -> bytes:
+    decoder = zlib.decompressobj()
+    result = decoder.decompress(compressed, maximum + 1)
+    if len(result) > maximum or decoder.unconsumed_tail:
+        raise ValueError("Decompressed payload is too large.")
+    tail = decoder.flush()
+    if len(result) + len(tail) > maximum:
+        raise ValueError("Decompressed payload is too large.")
+    if not decoder.eof:
+        raise ValueError("Compressed payload is incomplete.")
+    return result + tail
+
+
+def json_safe(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, bytes):
+        return {"type": "bytes", "size": len(value), "hex": value[:4096].hex(), "truncated": len(value) > 4096}
+    if isinstance(value, dict):
+        return {str(k): json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [json_safe(v) for v in value]
+    return str(value)
+
+
+def shannon_entropy(data: bytes) -> float:
+    if not data:
+        return 0.0
+    counts = collections.Counter(data)
+    n = len(data)
+    return -sum((count / n) * math.log2(count / n) for count in counts.values())
+
+
+# ============================================================
+# DYNAMIC HEAVY-TASK LIMITER
+# ============================================================
+
+class DynamicLimiter:
+    def __init__(self, limit: int = 3):
+        self.limit = limit
+        self.active = 0
+        self.condition = asyncio.Condition()
+
+    async def set_limit(self, value: int) -> None:
+        value = max(1, min(int(value), 16))
+        async with self.condition:
+            self.limit = value
+            self.condition.notify_all()
+
+    async def __aenter__(self):
+        async with self.condition:
+            while self.active >= self.limit:
+                await self.condition.wait()
+            self.active += 1
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        async with self.condition:
+            self.active = max(0, self.active - 1)
+            self.condition.notify_all()
+
+
+heavy_limiter = DynamicLimiter(3)
+
+
+async def run_blocking(function, *args, **kwargs):
+    async with heavy_limiter:
+        return await asyncio.to_thread(function, *args, **kwargs)
+
+
+# ============================================================
+# SETTINGS
+# ============================================================
+
+GLOBAL_SETTING_DEFAULTS: dict[str, Any] = {
+    "maintenance": False,
+    "maintenance_reason": "Maintenance in progress.",
+    "scheduler_enabled": True,
+    "file_commands": True,
+    "qr_commands": True,
+    "crypto_commands": True,
+    "classical_commands": True,
+    "sound_commands": True,
+    "max_file_mb": 25,
+    "max_qr_parts": 100,
+    "heavy_task_limit": 3,
+    "default_timezone": "UTC",
+    "presence_status": "online",
+    "presence_type": "playing",
+    "presence_text": "",
+}
+
+SERVER_SETTING_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "file_commands": True,
+    "qr_commands": True,
+    "crypto_commands": True,
+    "classical_commands": True,
+    "sound_commands": True,
+    "scheduler": True,
+    "timezone": "UTC",
+    "max_repeat": 10,
+    "log_channel_id": 0,
+}
+
+COMMAND_FAMILY_SETTINGS = {
+    "file": "file_commands",
+    "qr": "qr_commands",
+    "crypto": "crypto_commands",
+    "classical": "classical_commands",
+    "sound": "sound_commands",
+}
+
+SCHEDULER_ROOT_COMMANDS = {
+    "schedule", "schedule_long", "scheduled", "cancel_schedule", "remindme",
+    "delete_after", "edit_after", "repeat", "reveal",
+}
+
+
+def encode_setting(value: Any) -> str:
+    return json.dumps(value)
+
+
+def decode_setting(value: Optional[str], default: Any) -> Any:
+    if value is None:
+        return default
+    try:
+        return json.loads(value)
+    except Exception:
+        return default
+
+
+def parse_setting_value(raw: str, default: Any) -> Any:
+    raw = raw.strip()
+    if isinstance(default, bool):
+        low = raw.lower()
+        if low in {"true", "yes", "on", "1"}:
+            return True
+        if low in {"false", "no", "off", "0"}:
+            return False
+        raise ValueError("Expected true/false.")
+    if isinstance(default, int):
+        return int(raw)
+    return raw
+
+
+def validate_global_setting_value(key: str, value: Any) -> Any:
+    if key == "max_file_mb" and not 1 <= int(value) <= 100:
+        raise ValueError("max_file_mb must be 1-100.")
+    if key == "max_qr_parts" and not 1 <= int(value) <= 500:
+        raise ValueError("max_qr_parts must be 1-500.")
+    if key == "heavy_task_limit" and not 1 <= int(value) <= 16:
+        raise ValueError("heavy_task_limit must be 1-16.")
+    if key == "default_timezone":
+        ZoneInfo(str(value))
+    if key == "presence_status" and value not in {"online", "idle", "dnd", "invisible"}:
+        raise ValueError("Invalid presence status.")
+    if key == "presence_type" and value not in {"playing", "watching", "listening", "competing"}:
+        raise ValueError("Invalid presence type.")
+    if key == "maintenance_reason" and len(str(value)) > 300:
+        raise ValueError("Maintenance reason is too long.")
+    return value
+
+
+def validate_server_setting_value(key: str, value: Any) -> Any:
+    if key == "timezone":
+        ZoneInfo(str(value))
+    if key == "max_repeat" and not 1 <= int(value) <= 100:
+        raise ValueError("max_repeat must be 1-100.")
+    if key == "log_channel_id" and int(value) < 0:
+        raise ValueError("Invalid channel ID.")
+    return value
+
+
+async def get_global_setting(key: str) -> Any:
+    if key not in GLOBAL_SETTING_DEFAULTS:
+        raise ValueError(f"Unknown global setting: {key}")
+    default = GLOBAL_SETTING_DEFAULTS[key]
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute("SELECT value FROM global_settings WHERE key = ?", (key,))
+        row = await cursor.fetchone()
+    return default if row is None else decode_setting(row[0], default)
+
+
+async def set_global_setting(key: str, value: Any) -> None:
+    if key not in GLOBAL_SETTING_DEFAULTS:
+        raise ValueError(f"Unknown global setting: {key}")
+    value = validate_global_setting_value(key, value)
+    async with aiosqlite.connect(DATABASE) as db:
+        await db.execute(
+            "INSERT INTO global_settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, encode_setting(value)),
+        )
+        await db.commit()
+    if key == "heavy_task_limit":
+        await heavy_limiter.set_limit(int(value))
+
+
+async def get_server_setting(guild_id: int, key: str) -> Any:
+    if key not in SERVER_SETTING_DEFAULTS:
+        raise ValueError(f"Unknown server setting: {key}")
+    default = SERVER_SETTING_DEFAULTS[key]
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute(
+            "SELECT value FROM server_settings WHERE guild_id=? AND key=?", (guild_id, key)
+        )
+        row = await cursor.fetchone()
+    return default if row is None else decode_setting(row[0], default)
+
+
+async def set_server_setting(guild_id: int, key: str, value: Any) -> None:
+    if key not in SERVER_SETTING_DEFAULTS:
+        raise ValueError(f"Unknown server setting: {key}")
+    value = validate_server_setting_value(key, value)
+    async with aiosqlite.connect(DATABASE) as db:
+        await db.execute(
+            "INSERT INTO server_settings(guild_id,key,value) VALUES (?,?,?) "
+            "ON CONFLICT(guild_id,key) DO UPDATE SET value=excluded.value",
+            (guild_id, key, encode_setting(value)),
+        )
+        await db.commit()
+
+
+async def get_effective_timezone(guild_id: Optional[int]) -> ZoneInfo:
+    name = (
+        await get_server_setting(guild_id, "timezone")
+        if guild_id is not None
+        else await get_global_setting("default_timezone")
+    )
+    try:
+        return ZoneInfo(str(name))
+    except Exception as exc:
+        raise ValueError(f"Invalid timezone: {name}") from exc
+
+
+# ============================================================
+# DATABASE / MIGRATION
+# ============================================================
+
+SCHEDULER_COLUMNS = {
+    "status": "TEXT NOT NULL DEFAULT 'pending'",
+    "attempts": "INTEGER NOT NULL DEFAULT 0",
+    "next_attempt": "REAL",
+    "last_error": "TEXT",
+    "claimed_at": "REAL",
+    "delivery_context": "TEXT NOT NULL DEFAULT 'channel'",
+    "delivered_message_id": "INTEGER",
+    "interaction_token": "TEXT",
+    "interaction_application_id": "INTEGER",
+    "interaction_expires_at": "REAL",
+}
+
+
+async def init_database() -> None:
+    async with aiosqlite.connect(DATABASE) as db:
+        await db.execute("PRAGMA journal_mode=WAL")
+        await db.execute("PRAGMA busy_timeout=5000")
+        await db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS scheduled_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                message TEXT NOT NULL,
+                run_at REAL NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'send',
+                target_message_id INTEGER,
+                created_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS todos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                completed INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                UNIQUE(user_id, name)
+            );
+
+            CREATE TABLE IF NOT EXISTS global_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS server_settings (
+                guild_id INTEGER NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY(guild_id, key)
+            );
+
+            CREATE TABLE IF NOT EXISTS dev_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                developer_id INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                target TEXT,
+                details TEXT,
+                success INTEGER NOT NULL,
+                created_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS channel_lock_state (
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                send_messages_state INTEGER,
+                PRIMARY KEY(guild_id, channel_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS user_response_settings (
+                user_id INTEGER PRIMARY KEY,
+                mode INTEGER NOT NULL DEFAULT 1,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS server_response_settings (
+                guild_id INTEGER PRIMARY KEY,
+                anonymous_enabled INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL
+            );
+            """
+        )
+        await db.commit()
+
+
+async def migrate_database() -> None:
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute("PRAGMA table_info(scheduled_messages)")
+        existing = {row[1] for row in await cursor.fetchall()}
+        for column, definition in SCHEDULER_COLUMNS.items():
+            if column not in existing:
+                await db.execute(f"ALTER TABLE scheduled_messages ADD COLUMN {column} {definition}")
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_scheduler_due ON scheduled_messages(status, run_at, next_attempt)"
+        )
+        await db.execute(
+            "UPDATE scheduled_messages SET delivery_context='dm' WHERE mode='long_dm' OR channel_id=0"
+        )
+        await db.commit()
+
+
+# ============================================================
+# COMMAND FEATURE GATE / BOT
+# ============================================================
+
+class FeatureDisabled(app_commands.CheckFailure):
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
+
+
+async def command_enabled(interaction: discord.Interaction) -> tuple[bool, Optional[str]]:
+    if is_bot_developer(interaction.user.id):
+        return True, None
+
+    if await get_global_setting("maintenance"):
+        return False, str(await get_global_setting("maintenance_reason"))
+
+    command = interaction.command
+    if command is None:
+        return True, None
+    root = command.qualified_name.split(" ", 1)[0]
+
+    family = COMMAND_FAMILY_SETTINGS.get(root)
+    if family:
+        if not await get_global_setting(family):
+            return False, "That command family is currently disabled."
+        if interaction.guild_id is not None and not await get_server_setting(interaction.guild_id, family):
+            return False, "That command family is disabled in this server."
+
+    if root in SCHEDULER_ROOT_COMMANDS:
+        if not await get_global_setting("scheduler_enabled"):
+            return False, "Scheduling is currently disabled."
+        if interaction.guild_id is not None and not await get_server_setting(interaction.guild_id, "scheduler"):
+            return False, "Scheduling is disabled in this server."
+
+    if interaction.guild_id is not None and not await get_server_setting(interaction.guild_id, "enabled"):
+        return False, "The bot is disabled in this server."
+
+    return True, None
+
+
+class ManagedCommandTree(app_commands.CommandTree):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        enabled, reason = await command_enabled(interaction)
+        if not enabled:
+            raise FeatureDisabled(reason or "This command is disabled.")
+        return True
+
+
+class MyBot(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.default()
+        intents.message_content = True
+        intents.members = os.getenv("ENABLE_MEMBERS_INTENT", "0").lower() in {"1", "true", "yes", "on"}
+        super().__init__(
+            command_prefix="!",
+            intents=intents,
+            tree_cls=ManagedCommandTree,
+            allowed_mentions=discord.AllowedMentions.none(),
+            allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=True, private_channel=True),
+            allowed_installs=app_commands.AppInstallationType(guild=True, user=True),
+            strip_after_prefix=True,
+        )
+        self.scheduler_wakeup = asyncio.Event()
+        self.scheduler_task: Optional[asyncio.Task] = None
+        self.presence_task: Optional[asyncio.Task] = None
+
+    async def setup_hook(self):
+        await init_database()
+        await migrate_database()
+        await recover_abandoned_jobs()
+        await heavy_limiter.set_limit(int(await get_global_setting("heavy_task_limit")))
+        startup_self_check(self.tree)
+        # Do not start the potentially large sound scan until Discord is fully
+        # connected.  Sound indexing is optional and must never prevent login.
+        self.scheduler_task = asyncio.create_task(scheduler_worker(self), name="scheduler-worker")
+        self.presence_task = asyncio.create_task(restore_presence(self), name="presence-restore")
+        try:
+            synced = await self.tree.sync()
+        except Exception:
+            # A malformed/new command or a temporary Discord API problem should
+            # not terminate the entire process.  The traceback remains in the
+            # console so the exact sync problem is still visible.
+            logger.exception("Application-command sync failed; continuing with the previously synced command set")
+        else:
+            logger.info("Synced %d root application commands", len(synced))
+
+    async def close(self):
+        for task in (self.scheduler_task, self.presence_task):
+            if task is not None and not task.done():
+                task.cancel()
+        for task in (self.scheduler_task, self.presence_task):
+            if task is not None:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.exception("Background task failed during shutdown")
+        await super().close()
+
+
+bot = MyBot()
+
+
+# ============================================================
+# RESPONSE MODE SYSTEM
+# ============================================================
+
+# Per-user response modes:
+#   1 = private interaction response (default)
+#   2 = public interaction response
+#   3 = detached public message prefixed with "<user> says:"
+#   4 = detached anonymous public message
+#
+# Mode 4 is always available in DMs. In servers it is only effective when a
+# member with Manage Server has enabled anonymous responses for that guild.
+
+RESPONSE_MODE_PRIVATE = 1
+RESPONSE_MODE_PUBLIC = 2
+RESPONSE_MODE_RELAY = 3
+RESPONSE_MODE_ANONYMOUS = 4
+
+RESPONSE_MODE_NAMES = {
+    RESPONSE_MODE_PRIVATE: "private",
+    RESPONSE_MODE_PUBLIC: "public",
+    RESPONSE_MODE_RELAY: "relay",
+    RESPONSE_MODE_ANONYMOUS: "anonymous",
+}
+
+
+async def get_user_response_mode(user_id: int) -> int:
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute(
+            "SELECT mode FROM user_response_settings WHERE user_id=?",
+            (user_id,),
+        )
+        row = await cursor.fetchone()
+    if row is None:
+        return RESPONSE_MODE_PRIVATE
+    try:
+        mode = int(row[0])
+    except (TypeError, ValueError):
+        return RESPONSE_MODE_PRIVATE
+    return mode if mode in RESPONSE_MODE_NAMES else RESPONSE_MODE_PRIVATE
+
+
+async def set_user_response_mode(user_id: int, mode: int) -> None:
+    if mode not in RESPONSE_MODE_NAMES:
+        raise ValueError("Response mode must be 1, 2, 3, or 4.")
+    async with aiosqlite.connect(DATABASE) as db:
+        await db.execute(
+            """
+            INSERT INTO user_response_settings(user_id, mode, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                mode=excluded.mode,
+                updated_at=excluded.updated_at
+            """,
+            (user_id, mode, time.time()),
+        )
+        await db.commit()
+
+
+async def get_server_anonymous_enabled(guild_id: int) -> bool:
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute(
+            "SELECT anonymous_enabled FROM server_response_settings WHERE guild_id=?",
+            (guild_id,),
+        )
+        row = await cursor.fetchone()
+    return bool(row[0]) if row is not None else False
+
+
+async def set_server_anonymous_enabled(guild_id: int, enabled: bool) -> None:
+    async with aiosqlite.connect(DATABASE) as db:
+        await db.execute(
+            """
+            INSERT INTO server_response_settings(guild_id, anonymous_enabled, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                anonymous_enabled=excluded.anonymous_enabled,
+                updated_at=excluded.updated_at
+            """,
+            (guild_id, int(enabled), time.time()),
+        )
+        await db.commit()
+
+
+async def get_effective_response_mode(interaction: discord.Interaction) -> int:
+    # Cache the resolved mode for the lifetime of one interaction. This avoids
+    # hitting SQLite on every follow-up sent by the same command.
+    cached = interaction.extras.get("_calamity_response_mode")
+    if isinstance(cached, int) and cached in RESPONSE_MODE_NAMES:
+        return cached
+
+    requested = await get_user_response_mode(interaction.user.id)
+    effective = requested
+
+    # Anonymous mode is unconditional in DMs/private contexts. In a guild the
+    # server administrator must have explicitly enabled it first.
+    if requested == RESPONSE_MODE_ANONYMOUS and interaction.guild_id is not None:
+        if not await get_server_anonymous_enabled(interaction.guild_id):
+            effective = RESPONSE_MODE_PRIVATE
+
+    interaction.extras["_calamity_response_mode"] = effective
+    interaction.extras["_calamity_requested_response_mode"] = requested
+    return effective
+
+
+def _safe_response_display_name(interaction: discord.Interaction) -> str:
+    raw = getattr(interaction.user, "display_name", None) or getattr(interaction.user, "name", "User")
+    value = discord.utils.escape_mentions(str(raw))
+    return discord.utils.escape_markdown(value)
+
+
+def _decorate_relay_content(interaction: discord.Interaction, content: Any) -> str:
+    prefix = f"**{_safe_response_display_name(interaction)} says:**"
+    if content is None:
+        return prefix
+    text = str(content)
+    combined = f"{prefix}\n{text}"
+    if len(combined) <= 2000:
+        return combined
+    # All normal result helpers already stay below this size. This final guard
+    # only protects direct commands such as /say from a prefix overflow.
+    room = max(0, 1999 - len(prefix) - 1)
+    return f"{prefix}\n{text[:room]}…"
+
+
+def _is_private_channel_interaction(interaction: discord.Interaction) -> bool:
+    """Return True for a user-install interaction in a DM/GDM that is not the bot DM.
+
+    Discord calls this the PRIVATE_CHANNEL interaction context. In this context a
+    user-installed app can answer the interaction in-place, but it does not have a
+    normal bot-authored Messageable connection to the conversation.
+    """
+    context = getattr(interaction, "context", None)
+    return bool(context is not None and getattr(context, "private_channel", False))
+
+
+def _guild_can_detach_response(interaction: discord.Interaction) -> bool:
+    """Return whether CALAMITY can post a normal bot-authored message here.
+
+    Do not key this off the installation context used for the interaction. A user
+    install can invoke a command in a guild where the bot is also installed, and
+    in that case the bot can still have perfectly valid channel permissions.
+    """
+    if interaction.guild is None:
+        return True
+
+    channel = interaction.channel
+    member = interaction.guild.me
+    if channel is None or member is None or not hasattr(channel, "send"):
+        return False
+
+    if hasattr(channel, "permissions_for"):
+        permissions = channel.permissions_for(member)
+        if not getattr(permissions, "view_channel", False):
+            return False
+        if isinstance(channel, discord.Thread):
+            if not getattr(permissions, "send_messages_in_threads", False):
+                return False
+        elif not getattr(permissions, "send_messages", False):
+            return False
+
+    return True
+
+
+async def _detached_response_destination(interaction: discord.Interaction):
+    if interaction.guild is not None:
+        if not _guild_can_detach_response(interaction):
+            return None
+        return interaction.channel
+
+    # In PRIVATE_CHANNEL (a DM/GDM with other users) routing is handled by the
+    # interaction response itself so the result stays in that conversation.
+    # This branch is therefore only used for the normal one-to-one bot DM.
+    user = interaction.user
+    dm = getattr(user, "dm_channel", None)
+    if dm is not None:
+        return dm
+    try:
+        return await user.create_dm()
+    except (discord.Forbidden, discord.HTTPException):
+        return None
+
+
+async def _delete_routing_ack(interaction: discord.Interaction) -> None:
+    try:
+        await interaction.delete_original_response()
+    except (discord.NotFound, discord.HTTPException, discord.ClientException):
+        pass
+
+
+async def routed_defer(
+    interaction: discord.Interaction,
+    *,
+    force_private: bool = False,
+    thinking: bool = True,
+    **kwargs,
+):
+    if interaction.response.is_done():
+        return None
+
+    if force_private:
+        ephemeral = True
+    else:
+        mode = await get_effective_response_mode(interaction)
+        if mode == RESPONSE_MODE_PRIVATE:
+            ephemeral = True
+        elif mode == RESPONSE_MODE_PUBLIC:
+            ephemeral = False
+        elif mode == RESPONSE_MODE_RELAY:
+            if _is_private_channel_interaction(interaction):
+                # Keep the slash-command acknowledgement private. The actual result
+                # is sent as a separate public follow-up so the shared chat does not
+                # use the command response itself as the visible message.
+                ephemeral = True
+            else:
+                # In guilds or the bot DM, a detached bot-authored message can be
+                # used, so keep the temporary acknowledgement private.
+                ephemeral = _guild_can_detach_response(interaction)
+        else:  # anonymous
+            if _is_private_channel_interaction(interaction):
+                # As with relay mode, keep the original slash response private and
+                # publish the result through a separate follow-up.
+                ephemeral = True
+            else:
+                # In guilds, anonymous must not fall back to an attributed public
+                # interaction response. Keep the acknowledgement private.
+                ephemeral = True
+
+    kwargs.pop("ephemeral", None)
+    return await interaction.response.defer(
+        ephemeral=ephemeral,
+        thinking=thinking,
+        **kwargs,
+    )
+
+
+async def _recover_original_interaction_response(interaction: discord.Interaction):
+    """Return an already-created original response after a lost HTTP reply, if possible."""
+    try:
+        return await interaction.original_response()
+    except Exception:
+        return None
+
+
+async def _initial_interaction_send_resilient(
+    interaction: discord.Interaction,
+    content: Any,
+    kwargs: dict[str, Any],
+):
+    """Send the initial interaction response with one bounded retry on transport loss.
+
+    A short Windows/network interruption can make aiohttp lose the HTTP response even
+    when Discord accepted the interaction acknowledgement.  Retrying blindly can then
+    produce Discord error 40060 (already acknowledged).  If that happens we recover
+    the original response instead of emitting a duplicate follow-up.
+    """
+    try:
+        return await interaction.response.send_message(content, **kwargs)
+    except (aiohttp.ClientError, ConnectionError, OSError, asyncio.TimeoutError) as exc:
+        logger.warning(
+            "Transient Discord HTTP failure while acknowledging interaction %s: %s: %s; retrying once",
+            getattr(interaction, "id", "unknown"),
+            type(exc).__name__,
+            exc,
+        )
+        await asyncio.sleep(0.8)
+
+        # If discord.py already knows the acknowledgement completed, recover it.
+        if interaction.response.is_done():
+            recovered = await _recover_original_interaction_response(interaction)
+            if recovered is not None:
+                return recovered
+            raise
+
+        try:
+            return await interaction.response.send_message(content, **kwargs)
+        except discord.InteractionResponded:
+            recovered = await _recover_original_interaction_response(interaction)
+            if recovered is not None:
+                return recovered
+            raise
+        except discord.HTTPException as retry_exc:
+            # 40060 = Interaction has already been acknowledged. This can happen
+            # when Discord received the first request but Windows lost the reply.
+            if getattr(retry_exc, "code", None) == 40060:
+                recovered = await _recover_original_interaction_response(interaction)
+                if recovered is not None:
+                    return recovered
+            raise
+
+
+async def routed_send(
+    interaction: discord.Interaction,
+    content: Any = None,
+    *,
+    force_private: bool = False,
+    **kwargs,
+):
+    mode = RESPONSE_MODE_PRIVATE if force_private else await get_effective_response_mode(interaction)
+    kwargs.pop("ephemeral", None)
+    kwargs.setdefault("allowed_mentions", discord.AllowedMentions.none())
+
+    if mode == RESPONSE_MODE_RELAY:
+        content = _decorate_relay_content(interaction, content)
+    elif content is not None and not isinstance(content, str):
+        content = str(content)
+
+    # PRIVATE_CHANNEL means a DM/GDM with someone other than the bot.
+    # We cannot send a normal bot-authored message there, but we can keep the
+    # original slash acknowledgement ephemeral and then create a separate public
+    # follow-up. This keeps the visible shared-chat result separate from the
+    # original command response. Discord still retains interaction metadata
+    # internally for follow-ups, which an app cannot remove.
+    if mode in {RESPONSE_MODE_RELAY, RESPONSE_MODE_ANONYMOUS} and _is_private_channel_interaction(interaction):
+        ack_text = "Sending…"
+
+        if not interaction.response.is_done():
+            await interaction.response.send_message(
+                ack_text,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        else:
+            # routed_defer uses an ephemeral deferred response for these modes.
+            # Fulfil that deferred original first; otherwise Discord may treat the
+            # first follow-up as the original response and preserve its ephemeral flag.
+            try:
+                await interaction.edit_original_response(
+                    content=ack_text,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except (discord.NotFound, discord.HTTPException):
+                pass
+
+        public_kwargs = dict(kwargs)
+        public_kwargs["ephemeral"] = False
+        try:
+            sent = await interaction.followup.send(content, **public_kwargs)
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            # Keep failures private instead of exposing an anonymous/relay command
+            # through a fallback response with different visibility semantics.
+            try:
+                await interaction.edit_original_response(
+                    content=f"CALAMITY could not post the shared-chat result: {exc}",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except (discord.NotFound, discord.HTTPException):
+                pass
+            return None
+
+        interaction.extras["_calamity_detached_message"] = sent
+        await _delete_routing_ack(interaction)
+        return sent
+
+    # Modes 3 and 4 are intentionally detached from the slash-command reply in
+    # guilds where the bot has normal channel access. The slash invocation gets
+    # a short private acknowledgement which is then deleted, leaving only the
+    # detached bot-authored message visible in the channel.
+    if mode in {RESPONSE_MODE_RELAY, RESPONSE_MODE_ANONYMOUS}:
+        destination = await _detached_response_destination(interaction)
+        if destination is not None:
+            if not interaction.response.is_done():
+                try:
+                    await interaction.response.defer(ephemeral=True, thinking=True)
+                except discord.InteractionResponded:
+                    pass
+
+            send_kwargs = dict(kwargs)
+            send_kwargs.pop("ephemeral", None)
+            try:
+                sent = await destination.send(content, **send_kwargs)
+            except (discord.Forbidden, discord.HTTPException):
+                # Do not retry a potentially already-consumed file object or
+                # accidentally reveal an anonymous invocation. Fail closed.
+                private_kwargs = {"ephemeral": True, "allowed_mentions": discord.AllowedMentions.none()}
+                failure = "CALAMITY could not post the detached response in this channel."
+                if interaction.response.is_done():
+                    return await interaction.followup.send(failure, **private_kwargs)
+                return await interaction.response.send_message(failure, **private_kwargs)
+
+            interaction.extras["_calamity_detached_message"] = sent
+            await _delete_routing_ack(interaction)
+            return sent
+
+        # Relay has a useful public fallback for User-Install-only guilds where
+        # there is no normal bot channel connection. Anonymous does not: falling
+        # back publicly could expose who invoked it, so it fails closed to private.
+        if mode == RESPONSE_MODE_RELAY:
+            mode = RESPONSE_MODE_PUBLIC
+        else:
+            mode = RESPONSE_MODE_PRIVATE
+            if content is None:
+                content = "Anonymous response could not be posted in this context."
+
+    ephemeral = mode == RESPONSE_MODE_PRIVATE
+    kwargs["ephemeral"] = ephemeral
+
+    if interaction.response.is_done():
+        return await interaction.followup.send(content, **kwargs)
+    return await _initial_interaction_send_resilient(interaction, content, kwargs)
+
+
+async def routed_edit_original(
+    interaction: discord.Interaction,
+    *,
+    force_private: bool = False,
+    **kwargs,
+):
+    mode = RESPONSE_MODE_PRIVATE if force_private else await get_effective_response_mode(interaction)
+
+    if mode == RESPONSE_MODE_RELAY and "content" in kwargs:
+        kwargs["content"] = _decorate_relay_content(interaction, kwargs.get("content"))
+
+    if mode in {RESPONSE_MODE_RELAY, RESPONSE_MODE_ANONYMOUS}:
+        message = interaction.extras.get("_calamity_detached_message")
+        if isinstance(message, discord.Message):
+            allowed = {"content", "embed", "embeds", "attachments", "view", "allowed_mentions", "suppress"}
+            edit_kwargs = {key: value for key, value in kwargs.items() if key in allowed}
+            edit_kwargs.setdefault("allowed_mentions", discord.AllowedMentions.none())
+            return await message.edit(**edit_kwargs)
+
+    kwargs.setdefault("allowed_mentions", discord.AllowedMentions.none())
+    return await interaction.edit_original_response(**kwargs)
+
+
+# ============================================================
+# OUTPUT HELPERS
+# ============================================================
+
+async def send_text_result(
+    interaction: discord.Interaction,
+    text: Any,
+    *,
+    filename: str = "result.txt",
+    ephemeral: bool = True,
+    force_private: bool = False,
+):
+    text = str(text)
+    if len(text) <= 1750 and "```" not in text:
+        kwargs = {"content": f"```text\n{text}\n```", "ephemeral": ephemeral}
+    else:
+        kwargs = {
+            "content": "Result attached.",
+            "file": discord.File(io.BytesIO(text.encode("utf-8", errors="replace")), filename=safe_filename(filename)),
+            "ephemeral": ephemeral,
+        }
+    return await routed_send(interaction, force_private=force_private, **kwargs)
+
+
+async def send_generated_file(
+    interaction: discord.Interaction,
+    data: bytes | io.BytesIO,
+    filename: str,
+    *,
+    content: str = "Result attached.",
+    ephemeral: bool = True,
+    force_private: bool = False,
+) -> bool:
+    raw = data.getvalue() if isinstance(data, io.BytesIO) else bytes(data)
+    limit = getattr(interaction, "filesize_limit", None)
+    if limit is not None and len(raw) > limit:
+        message = (
+            "Generated output exceeds Discord's file limit for this interaction.\n"
+            f"Generated: {len(raw):,} bytes\nLimit: {limit:,} bytes"
+        )
+        await routed_send(interaction, message, force_private=True)
+        return False
+    file = discord.File(io.BytesIO(raw), filename=safe_filename(filename))
+    await routed_send(interaction, content, file=file, ephemeral=ephemeral, force_private=force_private)
+    return True
+
+
+async def read_attachment_checked(
+    attachment: discord.Attachment,
+    *,
+    maximum: Optional[int] = None,
+) -> bytes:
+    if maximum is None:
+        max_mb = max(1, min(int(await get_global_setting("max_file_mb")), 100))
+        maximum = max_mb * 1024 * 1024
+    if attachment.size > maximum:
+        raise ValueError(
+            f"Attachment is too large. Size: {attachment.size:,} bytes; maximum: {maximum:,} bytes."
+        )
+    try:
+        return await attachment.read()
+    except discord.Forbidden as exc:
+        raise ValueError("Bot cannot access that attachment.") from exc
+    except discord.NotFound as exc:
+        raise ValueError("Attachment no longer exists.") from exc
+    except discord.HTTPException as exc:
+        raise ValueError("Discord failed to download the attachment.") from exc
+
+
+# ============================================================
+# PERSISTENT SCHEDULER
+# ============================================================
+
+class PermanentJobError(Exception):
+    pass
+
+
+SCHEDULER_LEASE = 120
+
+
+def parse_when_value(value: str, tz: ZoneInfo) -> float:
+    value = value.strip()
+    match = re.fullmatch(r"(\d+)\s*([smhd])", value, re.I)
+    if match:
+        amount = int(match.group(1))
+        unit = match.group(2).lower()
+        seconds = amount * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+        if seconds <= 0:
+            raise ValueError("Delay must be positive.")
+        if seconds > MAX_SCHEDULE_SECONDS:
+            raise ValueError("Scheduled time is too far in the future (maximum 10 years).")
+        return time.time() + seconds
+
+    formats = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M")
+    for fmt in formats:
+        try:
+            dt = datetime.strptime(value, fmt).replace(tzinfo=tz)
+            ts = dt.timestamp()
+            now = time.time()
+            if ts <= now:
+                raise ValueError("Scheduled time must be in the future.")
+            if ts - now > MAX_SCHEDULE_SECONDS:
+                raise ValueError("Scheduled time is too far in the future (maximum 10 years).")
+            return ts
+        except ValueError as exc:
+            if "future" in str(exc):
+                raise
+            continue
+    raise ValueError("Use a relative time like 30m/2h/3d or YYYY-MM-DD HH:MM[:SS].")
+
+
+async def create_scheduled_job(
+    *,
+    user_id: int,
+    channel_id: int,
+    message: str,
+    run_at: float,
+    mode: str,
+    target_message_id: Optional[int] = None,
+    delivery_context: str = "channel",
+    interaction_token: Optional[str] = None,
+    interaction_application_id: Optional[int] = None,
+    interaction_expires_at: Optional[float] = None,
+) -> int:
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute(
+            """
+            INSERT INTO scheduled_messages(
+                user_id, channel_id, message, run_at, mode,
+                target_message_id, created_at, status, attempts,
+                delivery_context, interaction_token, interaction_application_id,
+                interaction_expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)
+            """,
+            (
+                user_id, channel_id, message, run_at, mode, target_message_id,
+                time.time(), delivery_context, interaction_token,
+                interaction_application_id, interaction_expires_at,
+            ),
+        )
+        await db.commit()
+        job_id = int(cursor.lastrowid)
+    bot.scheduler_wakeup.set()
+    return job_id
+
+
+async def claim_next_job() -> Optional[dict[str, Any]]:
+    now = time.time()
+    async with aiosqlite.connect(DATABASE) as db:
+        db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            """
+            SELECT * FROM scheduled_messages
+            WHERE status='pending' AND run_at<=?
+              AND (next_attempt IS NULL OR next_attempt<=?)
+            ORDER BY run_at, id
+            LIMIT 1
+            """,
+            (now, now),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            await db.commit()
+            return None
+        cursor = await db.execute(
+            "UPDATE scheduled_messages SET status='running', claimed_at=? WHERE id=? AND status='pending'",
+            (now, row["id"]),
+        )
+        if cursor.rowcount != 1:
+            await db.rollback()
+            return None
+        await db.commit()
+        return dict(row)
+
+
+async def recover_abandoned_jobs() -> None:
+    cutoff = time.time() - SCHEDULER_LEASE
+    async with aiosqlite.connect(DATABASE) as db:
+        await db.execute(
+            """
+            UPDATE scheduled_messages
+            SET status='pending', claimed_at=NULL
+            WHERE status='running' AND claimed_at IS NOT NULL AND claimed_at<?
+            """,
+            (cutoff,),
+        )
+        await db.commit()
+
+
+async def release_claim(job_id: int) -> None:
+    async with aiosqlite.connect(DATABASE) as db:
+        await db.execute(
+            "UPDATE scheduled_messages SET status='pending', claimed_at=NULL WHERE id=? AND status='running'",
+            (job_id,),
+        )
+        await db.commit()
+
+
+async def mark_job_success(job_id: int) -> None:
+    async with aiosqlite.connect(DATABASE) as db:
+        await db.execute("DELETE FROM scheduled_messages WHERE id=?", (job_id,))
+        await db.commit()
+
+
+async def mark_job_permanent_failure(job_id: int, error: Exception) -> None:
+    async with aiosqlite.connect(DATABASE) as db:
+        await db.execute(
+            """
+            UPDATE scheduled_messages
+            SET status='failed', last_error=?, claimed_at=NULL
+            WHERE id=?
+            """,
+            (str(error)[:1000], job_id),
+        )
+        await db.commit()
+
+
+async def mark_job_failure(job_id: int, error: Exception, attempts: int) -> None:
+    attempts += 1
+    if attempts >= 8:
+        await mark_job_permanent_failure(job_id, error)
+        return
+    delay = min(10 * (2 ** (attempts - 1)), 3600)
+    async with aiosqlite.connect(DATABASE) as db:
+        await db.execute(
+            """
+            UPDATE scheduled_messages
+            SET status='pending', attempts=?, next_attempt=?, last_error=?, claimed_at=NULL
+            WHERE id=?
+            """,
+            (attempts, time.time() + delay, str(error)[:1000], job_id),
+        )
+        await db.commit()
+
+
+async def record_job_delivery(job_id: int, message_id: int) -> None:
+    async with aiosqlite.connect(DATABASE) as db:
+        await db.execute(
+            "UPDATE scheduled_messages SET delivered_message_id=? WHERE id=?",
+            (message_id, job_id),
+        )
+        await db.commit()
+
+
+async def get_job_user(client: commands.Bot, user_id: int) -> discord.User:
+    user = client.get_user(user_id)
+    if user is None:
+        try:
+            user = await client.fetch_user(user_id)
+        except discord.NotFound as exc:
+            raise PermanentJobError("User no longer exists.") from exc
+    return user
+
+
+async def resolve_job_channel(client: commands.Bot, job: dict[str, Any]):
+    if job.get("delivery_context") == "dm" or job["mode"] == "long_dm":
+        user = await get_job_user(client, job["user_id"])
+        return user.dm_channel or await user.create_dm()
+    channel = client.get_channel(job["channel_id"])
+    if channel is not None:
+        return channel
+    try:
+        return await client.fetch_channel(job["channel_id"])
+    except discord.NotFound as exc:
+        raise PermanentJobError("Scheduled channel no longer exists.") from exc
+    except discord.Forbidden as exc:
+        raise PermanentJobError("Bot can no longer access the scheduled channel.") from exc
+
+
+async def execute_scheduled_job(client: commands.Bot, job: dict[str, Any]) -> None:
+    mode = job["mode"]
+
+    # User-install shared-DM/GDM jobs use the interaction webhook because a bot
+    # does not have a normal persistent Messageable connection to somebody else's
+    # private conversation. Interaction tokens expire after 15 minutes, therefore
+    # command creation limits these jobs to a shorter safety window.
+    if mode in {"interaction_followup", "interaction_edit", "interaction_delete"}:
+        token = job.get("interaction_token")
+        application_id = job.get("interaction_application_id")
+        expires_at = job.get("interaction_expires_at")
+
+        if not token or not application_id:
+            raise PermanentJobError("Same-chat job is missing its interaction credentials.")
+
+        if expires_at is not None and time.time() >= float(expires_at):
+            # A late reminder can still be salvaged by DM. Edits/deletes cannot be
+            # reproduced safely somewhere else, so notify the owner instead.
+            user = await get_job_user(client, job["user_id"])
+            dm = user.dm_channel or await user.create_dm()
+            if mode == "interaction_followup":
+                if job.get("delivered_message_id"):
+                    return
+                sent = await dm.send(
+                    "Same-chat delivery expired, so I delivered the reminder here instead:\n"
+                    + job["message"],
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                await record_job_delivery(job["id"], sent.id)
+                return
+
+            action = "edit" if mode == "interaction_edit" else "delete"
+            await dm.send(
+                f"A scheduled same-chat {action} could not run because Discord's "
+                "interaction token expired before the job executed.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            raise PermanentJobError(f"Same-chat {action} token expired.")
+
+        webhook = discord.Webhook.partial(
+            int(application_id),
+            str(token),
+            client=client,
+        )
+
+        try:
+            if mode == "interaction_followup":
+                if job.get("delivered_message_id"):
+                    return
+                sent = await webhook.send(
+                    job["message"],
+                    wait=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                await record_job_delivery(job["id"], sent.id)
+                return
+
+            message_id = job.get("target_message_id")
+            if not message_id:
+                raise PermanentJobError(f"{mode} job has no target message.")
+
+            if mode == "interaction_edit":
+                await webhook.edit_message(
+                    int(message_id),
+                    content=job["message"],
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            else:
+                try:
+                    await webhook.delete_message(int(message_id))
+                except discord.NotFound:
+                    # The desired final state is already true.
+                    pass
+            return
+
+        except discord.NotFound as exc:
+            if mode == "interaction_delete":
+                return
+            raise PermanentJobError("The same-chat message no longer exists.") from exc
+        except discord.Forbidden as exc:
+            raise PermanentJobError("Discord no longer allows access to this same-chat message.") from exc
+
+    channel = await resolve_job_channel(client, job)
+    if mode in {"send", "long_dm"}:
+        # If Discord accepted the message and the process crashed after the
+        # delivery ID was persisted but before the job row was deleted, do not
+        # send a duplicate when the lease recovery picks the job up again.
+        if job.get("delivered_message_id"):
+            return
+        sent = await channel.send(job["message"], allowed_mentions=discord.AllowedMentions.none())
+        await record_job_delivery(job["id"], sent.id)
+        return
+
+    if mode in {"edit", "delete"}:
+        message_id = job.get("target_message_id")
+        if not message_id:
+            raise PermanentJobError(f"{mode} job has no target message.")
+        try:
+            target = await channel.fetch_message(message_id)
+        except discord.NotFound as exc:
+            if mode == "delete":
+                return
+            raise PermanentJobError("Target message no longer exists.") from exc
+        if mode == "edit":
+            await target.edit(content=job["message"], allowed_mentions=discord.AllowedMentions.none())
+        else:
+            await target.delete()
+        return
+
+    raise PermanentJobError(f"Unknown scheduler mode: {mode}")
+
+
+async def process_job(client: commands.Bot, job: dict[str, Any]) -> None:
+    try:
+        await execute_scheduled_job(client, job)
+    except asyncio.CancelledError:
+        await release_claim(job["id"])
+        raise
+    except (PermanentJobError, discord.Forbidden, discord.NotFound) as exc:
+        await mark_job_permanent_failure(job["id"], exc)
+    except Exception as exc:
+        await mark_job_failure(job["id"], exc, int(job.get("attempts", 0)))
+    else:
+        await mark_job_success(job["id"])
+
+
+async def next_scheduler_delay() -> float:
+    now = time.time()
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute(
+            """
+            SELECT MIN(CASE WHEN next_attempt IS NOT NULL THEN MAX(run_at,next_attempt) ELSE run_at END)
+            FROM scheduled_messages WHERE status='pending'
+            """
+        )
+        row = await cursor.fetchone()
+    if row is None or row[0] is None:
+        return 60.0
+    return max(0.0, min(float(row[0]) - now, 60.0))
+
+
+async def scheduler_worker(client: MyBot) -> None:
+    await client.wait_until_ready()
+    last_recovery = 0.0
+    while not client.is_closed():
+        now = time.time()
+        if now - last_recovery >= 60:
+            await recover_abandoned_jobs()
+            last_recovery = now
+        if not await get_global_setting("scheduler_enabled"):
+            client.scheduler_wakeup.clear()
+            try:
+                await asyncio.wait_for(client.scheduler_wakeup.wait(), timeout=60)
+            except asyncio.TimeoutError:
+                pass
+            continue
+        job = await claim_next_job()
+        if job is not None:
+            await process_job(client, job)
+            continue
+        client.scheduler_wakeup.clear()
+        delay = await next_scheduler_delay()
+        try:
+            await asyncio.wait_for(client.scheduler_wakeup.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def cancel_scheduled_job(job_id: int, user_id: int) -> bool:
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute(
+            "DELETE FROM scheduled_messages WHERE id=? AND user_id=? AND status='pending'",
+            (job_id, user_id),
+        )
+        removed = cursor.rowcount == 1
+        await db.commit()
+    if removed:
+        bot.scheduler_wakeup.set()
+    return removed
+
+
+# ============================================================
+# PRESENCE
+# ============================================================
+
+VALID_PRESENCE_STATUS = {
+    "online": discord.Status.online,
+    "idle": discord.Status.idle,
+    "dnd": discord.Status.dnd,
+    "invisible": discord.Status.invisible,
+}
+
+
+def make_activity(activity_type: str, text: str):
+    if not text:
+        return None
+    activity_type = activity_type.lower()
+    if activity_type == "playing":
+        return discord.Game(name=text)
+    mapping = {
+        "watching": discord.ActivityType.watching,
+        "listening": discord.ActivityType.listening,
+        "competing": discord.ActivityType.competing,
+    }
+    if activity_type not in mapping:
+        raise ValueError("Activity must be playing, watching, listening or competing.")
+    return discord.Activity(type=mapping[activity_type], name=text)
+
+
+async def apply_saved_presence() -> None:
+    status_name = str(await get_global_setting("presence_status"))
+    activity_type = str(await get_global_setting("presence_type"))
+    text = str(await get_global_setting("presence_text"))
+    await bot.change_presence(
+        status=VALID_PRESENCE_STATUS.get(status_name, discord.Status.online),
+        activity=make_activity(activity_type, text),
+    )
+
+
+async def restore_presence(client: MyBot) -> None:
+    await client.wait_until_ready()
+    try:
+        await apply_saved_presence()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("Could not restore saved presence")
+
+
+# ============================================================
+# WORD SYSTEM
+# ============================================================
+
+WORD_GROUPS: dict[str, tuple[str, ...]] = {
+    "countries": tuple(x for x in """
+Afghanistan
+Albania
+Algeria
+Andorra
+Angola
+Argentina
+Armenia
+Australia
+Austria
+Azerbaijan
+Bahamas
+Bahrain
+Bangladesh
+Barbados
+Belarus
+Belgium
+Belize
+Benin
+Bhutan
+Bolivia
+Bosnia and Herzegovina
+Botswana
+Brazil
+Brunei
+Bulgaria
+Burkina Faso
+Burundi
+Cabo Verde
+Cambodia
+Cameroon
+Canada
+Central African Republic
+Chad
+Chile
+China
+Colombia
+Comoros
+Costa Rica
+Croatia
+Cuba
+Cyprus
+Czechia
+Denmark
+Djibouti
+Dominica
+Dominican Republic
+Ecuador
+Egypt
+El Salvador
+Equatorial Guinea
+Eritrea
+Estonia
+Eswatini
+Ethiopia
+Fiji
+Finland
+France
+Gabon
+Gambia
+Georgia
+Germany
+Ghana
+Greece
+Grenada
+Guatemala
+Guinea
+Guinea-Bissau
+Guyana
+Haiti
+Honduras
+Hungary
+Iceland
+India
+Indonesia
+Iran
+Iraq
+Ireland
+Israel
+Italy
+Ivory Coast
+Jamaica
+Japan
+Jordan
+Kazakhstan
+Kenya
+Kiribati
+Kuwait
+Kyrgyzstan
+Laos
+Latvia
+Lebanon
+Lesotho
+Liberia
+Libya
+Liechtenstein
+Lithuania
+Luxembourg
+Madagascar
+Malawi
+Malaysia
+Maldives
+Mali
+Malta
+Marshall Islands
+Mauritania
+Mauritius
+Mexico
+Micronesia
+Moldova
+Monaco
+Mongolia
+Montenegro
+Morocco
+Mozambique
+Myanmar
+Namibia
+Nauru
+Nepal
+Netherlands
+New Zealand
+Nicaragua
+Niger
+Nigeria
+North Korea
+North Macedonia
+Norway
+Oman
+Pakistan
+Palau
+Panama
+Papua New Guinea
+Paraguay
+Peru
+Philippines
+Poland
+Portugal
+Qatar
+Romania
+Russia
+Rwanda
+Saint Kitts and Nevis
+Saint Lucia
+Saint Vincent and the Grenadines
+Samoa
+San Marino
+Sao Tome and Principe
+Saudi Arabia
+Senegal
+Serbia
+Seychelles
+Sierra Leone
+Singapore
+Slovakia
+Slovenia
+Solomon Islands
+Somalia
+South Africa
+South Korea
+South Sudan
+Spain
+Sri Lanka
+Sudan
+Suriname
+Sweden
+Switzerland
+Syria
+Tajikistan
+Tanzania
+Thailand
+Timor-Leste
+Togo
+Tonga
+Trinidad and Tobago
+Tunisia
+Turkey
+Turkmenistan
+Tuvalu
+Uganda
+Ukraine
+United Arab Emirates
+United Kingdom
+United States
+Uruguay
+Uzbekistan
+Vanuatu
+Vatican City
+Venezuela
+Vietnam
+Yemen
+Zambia
+Zimbabwe
+""".splitlines() if x.strip()),
+    "capitals": tuple("Amsterdam Ankara Athens Baghdad Bangkok Beijing Berlin Bern Bogota Bratislava Brussels Bucharest Budapest Cairo Canberra Copenhagen Damascus Dhaka Dublin Helsinki Islamabad Jakarta Kabul Kampala Kathmandu Kyiv Lisbon Ljubljana London Madrid Manila MexicoCity Minsk Montevideo Moscow Nairobi NewDelhi Oslo Ottawa Paris Prague Pretoria Reykjavik Riga Riyadh Rome Santiago Sarajevo Seoul Singapore Sofia Stockholm Tallinn Tbilisi Tehran Tirana Tokyo Tunis Vienna Vilnius Warsaw Washington Wellington Yerevan Zagreb".split()),
+    "geography": tuple("archipelago bay canyon cape coast continent delta desert dune estuary fjord glacier gulf harbor hill island isthmus lagoon lake mountain ocean peninsula plain plateau reef river savanna sea shoreline strait stream tundra valley volcano waterfall wetland".split()),
+    "science": tuple("atom molecule electron proton neutron photon plasma gravity energy matter isotope element crystal mineral enzyme protein genome neuron cell organism bacteria virus fungus quantum orbit galaxy nebula comet asteroid meteor planet star supernova spectrum magnet prism frequency wavelength voltage current circuit catalyst entropy vector matrix theorem equation".split()),
+    "technology": tuple("algorithm archive binary bit byte cache cipher client cloud compiler console database debugger encryption ethernet firewall firmware gateway hash internet kernel keyboard latency memory network packet pixel protocol python router script server socket software terminal thread token vector virtual machine processor register cryptography checksum container emulator filesystem repository runtime opcode API".split()),
+    "animals": tuple("albatross alligator antelope badger bat bear beaver bison butterfly camel capybara cat cheetah cobra cougar coyote crab crocodile deer dolphin eagle elephant falcon ferret flamingo fox frog gazelle gecko giraffe goat gorilla hamster hawk hedgehog heron horse hyena jaguar kangaroo koala leopard lion llama lobster lynx meerkat mole monkey moose octopus otter owl panda panther parrot penguin rabbit raccoon raven rhinoceros salmon seal shark sloth snake sparrow squid squirrel swan tiger turtle whale wolf wombat zebra".split()),
+    "food": tuple("almond apple apricot avocado banana basil bean berry bread broccoli cabbage carrot cashew cherry cinnamon coconut coffee corn cucumber fig garlic grape hazelnut honey kiwi lemon lentil lime mango melon mint mushroom oat olive onion orange paprika peach pear pepper pineapple pistachio plum potato pumpkin raspberry rice rosemary saffron sesame spinach strawberry thyme tomato vanilla walnut watermelon wheat yogurt".split()),
+    "objects": tuple("anchor backpack basket bell blanket bottle box bridge brush bucket button cabinet candle chair clock compass cup curtain desk door drum envelope flag flashlight fork frame gate glass hammer helmet key kettle ladder lamp lantern map mirror needle notebook paper pencil piano pillow plate pocket radio rope ruler sail scissors shelf shield spoon table telescope thread tower umbrella wallet watch wheel window".split()),
+    "nature": tuple("acorn amber autumn blossom breeze brook cedar cloud clover coral dawn dew ember evergreen feather fern flame flower forest frost garden grass hazel horizon ivy jasmine lavender leaf lily maple meadow midnight mist moon moss oak ocean orchid pine rain river rose sand shadow silver sky snow spring star stone storm summer sunrise sunset thunder twilight violet water willow wind winter woodland".split()),
+}
+
+WORDLIST_FILES = ("EnglishSml.txt", "English.txt", "words.txt")
+MAX_WORDLIST_FILE = 10 * 1024 * 1024
+MAX_EXTERNAL_WORDS = 100000
+MAX_RANDOM_WORD_LENGTH = 50
+
+
+def safe_external_word(value: str) -> Optional[str]:
+    value = value.strip()
+    if not 2 <= len(value) <= MAX_RANDOM_WORD_LENGTH:
+        return None
+    if not re.fullmatch(r"[A-Za-z][A-Za-z'\-]*", value):
+        return None
+    return value
+
+
+def load_external_words() -> list[str]:
+    result: list[str] = []
+    for filename in WORDLIST_FILES:
+        path = SCRIPT_DIRECTORY / filename
+        if not path.is_file():
+            continue
+        try:
+            if path.stat().st_size > MAX_WORDLIST_FILE:
+                continue
+            with path.open("r", encoding="utf-8", errors="ignore") as file:
+                for line in file:
+                    word = safe_external_word(line)
+                    if word:
+                        result.append(word)
+                    if len(result) >= MAX_EXTERNAL_WORDS:
+                        return result
+        except OSError:
+            continue
+    return result
+
+
+def build_random_word_pool() -> tuple[str, ...]:
+    words: list[str] = []
+    for group in WORD_GROUPS.values():
+        words.extend(group)
+    words.extend(load_external_words())
+    unique: dict[str, str] = {}
+    for word in words:
+        unique.setdefault(word.casefold(), word)
+    return tuple(unique.values())
+
+
+RANDOM_WORDS = build_random_word_pool()
+WORD_COOLDOWN: dict[int, float] = {}
+WORD_COOLDOWN_SECONDS = 1.5
+
+
+def check_word_cooldown(user_id: int) -> float:
+    now = time.monotonic()
+    previous = WORD_COOLDOWN.get(user_id, 0.0)
+    remaining = WORD_COOLDOWN_SECONDS - (now - previous)
+    if remaining > 0:
+        return remaining
+    WORD_COOLDOWN[user_id] = now
+    if len(WORD_COOLDOWN) > 10000:
+        cutoff = now - 60
+        for uid, stamp in list(WORD_COOLDOWN.items()):
+            if stamp < cutoff:
+                WORD_COOLDOWN.pop(uid, None)
+    return 0.0
+
+
+# ============================================================
+# DEVELOPER SESSION SECURITY / AUDIT
+# ============================================================
+
+DEV_SESSION_SECONDS = 15 * 60
+DEV_MAX_PIN_FAILURES = 5
+DEV_FAILURE_WINDOW = 5 * 60
+DEV_LOCKOUT_SECONDS = 10 * 60
+DEV_CHALLENGE_TTL = 60
+DEV_SESSIONS: dict[int, float] = {}
+DEV_PIN_FAILURES: dict[int, list[float]] = {}
+DEV_LOCKOUTS: dict[int, float] = {}
+DEV_CHALLENGES: dict[int, dict[str, Any]] = {}
+DANGEROUS_DEV_ACTIONS = {"shutdown", "leave_guild", "reset_server", "clear_failed"}
+
+
+class DevSessionRequired(commands.CheckFailure):
+    pass
+
+
+def dev_session_remaining(user_id: int) -> float:
+    expiry = DEV_SESSIONS.get(user_id, 0.0)
+    remaining = expiry - time.monotonic()
+    if remaining <= 0:
+        DEV_SESSIONS.pop(user_id, None)
+        return 0.0
+    return remaining
+
+
+def dev_session_active(user_id: int) -> bool:
+    return dev_session_remaining(user_id) > 0
+
+
+def dev_lockout_remaining(user_id: int) -> float:
+    expiry = DEV_LOCKOUTS.get(user_id, 0.0)
+    remaining = expiry - time.monotonic()
+    if remaining <= 0:
+        DEV_LOCKOUTS.pop(user_id, None)
+        return 0.0
+    return remaining
+
+
+def record_dev_pin_failure(user_id: int) -> bool:
+    now = time.monotonic()
+    attempts = DEV_PIN_FAILURES.setdefault(user_id, [])
+    cutoff = now - DEV_FAILURE_WINDOW
+    attempts[:] = [stamp for stamp in attempts if stamp >= cutoff]
+    attempts.append(now)
+    if len(attempts) >= DEV_MAX_PIN_FAILURES:
+        DEV_LOCKOUTS[user_id] = now + DEV_LOCKOUT_SECONDS
+        attempts.clear()
+        return True
+    return False
+
+
+def create_dev_challenge(user_id: int, action: str, target: str = "") -> str:
+    token = secrets.token_hex(3).upper()
+    DEV_CHALLENGES[user_id] = {
+        "action": action,
+        "target": str(target),
+        "token": token,
+        "expires": time.monotonic() + DEV_CHALLENGE_TTL,
+    }
+    return token
+
+
+def consume_dev_challenge(user_id: int, action: str, token: str, target: str = "") -> bool:
+    challenge = DEV_CHALLENGES.pop(user_id, None)
+    if not challenge or time.monotonic() > challenge["expires"]:
+        return False
+    if challenge["action"] != action or challenge["target"] != str(target):
+        return False
+    return secrets.compare_digest(challenge["token"], token.upper())
+
+
+def developer_only():
+    async def predicate(ctx: commands.Context):
+        return is_bot_developer(ctx.author.id) and ctx.guild is None
+    return commands.check(predicate)
+
+
+def developer_unlocked():
+    async def predicate(ctx: commands.Context):
+        if not (is_bot_developer(ctx.author.id) and ctx.guild is None):
+            return False
+        if not dev_session_active(ctx.author.id):
+            raise DevSessionRequired("Developer console is locked.")
+        return True
+    return commands.check(predicate)
+
+
+async def audit_dev_action(
+    developer_id: int,
+    action: str,
+    *,
+    target: str = "",
+    details: str = "",
+    success: bool = True,
+):
+    async with aiosqlite.connect(DATABASE) as db:
+        await db.execute(
+            """
+            INSERT INTO dev_audit(developer_id,action,target,details,success,created_at)
+            VALUES (?,?,?,?,?,?)
+            """,
+            (developer_id, action, str(target)[:200], str(details)[:500], int(success), time.time()),
+        )
+        await db.commit()
+
+
+@bot.group(name="dev", invoke_without_command=True, hidden=True)
+async def dev(ctx: commands.Context):
+    if not is_bot_developer(ctx.author.id) or ctx.guild is not None:
+        return
+    await ctx.send("Developer console. Use `!dev status`, `!dev session`, or `/word` for the command summary.")
+
+
+@dev.command(name="unlock", hidden=True)
+@developer_only()
+async def dev_unlock(ctx: commands.Context, pin: str):
+    locked = dev_lockout_remaining(ctx.author.id)
+    if locked > 0:
+        await ctx.send(f"Developer console temporarily locked. Remaining: {locked:.0f}s")
+        return
+    if not BOT_DEV_PIN:
+        await ctx.send("Developer mutations are disabled because BOT_DEV_PIN is not configured.")
+        return
+    if not secrets.compare_digest(pin, BOT_DEV_PIN):
+        locked_out = record_dev_pin_failure(ctx.author.id)
+        await ctx.send("Too many failed attempts. Console locked." if locked_out else "Incorrect PIN.")
+        return
+    DEV_PIN_FAILURES.pop(ctx.author.id, None)
+    DEV_SESSIONS[ctx.author.id] = time.monotonic() + DEV_SESSION_SECONDS
+    await ctx.send(f"Developer session unlocked for {DEV_SESSION_SECONDS // 60} minutes.")
+
+
+@dev.command(name="lock", hidden=True)
+@developer_only()
+async def dev_lock(ctx: commands.Context):
+    DEV_SESSIONS.pop(ctx.author.id, None)
+    DEV_CHALLENGES.pop(ctx.author.id, None)
+    await ctx.send("Developer session locked.")
+
+
+@dev.command(name="session", hidden=True)
+@developer_only()
+async def dev_session(ctx: commands.Context):
+    remaining = dev_session_remaining(ctx.author.id)
+    await ctx.send("Developer session is locked." if remaining <= 0 else f"Developer session active. Expires in {remaining:.0f}s.")
+
+
+@dev.command(name="arm", hidden=True)
+@developer_unlocked()
+async def dev_arm(ctx: commands.Context, action: str, target: str = ""):
+    action = action.lower()
+    if action not in DANGEROUS_DEV_ACTIONS:
+        await ctx.send("Action must be one of: " + ", ".join(sorted(DANGEROUS_DEV_ACTIONS)))
+        return
+    token = create_dev_challenge(ctx.author.id, action, target)
+    await ctx.send(
+        f"Action armed: `{action}`\nTarget: `{target or '[none]'}`\n"
+        f"Confirmation token: `{token}`\nExpires in {DEV_CHALLENGE_TTL}s."
+    )
+
+
+@dev.command(name="status", hidden=True)
+@developer_only()
+async def dev_status(ctx: commands.Context):
+    async with aiosqlite.connect(DATABASE) as db:
+        pending = (await (await db.execute("SELECT COUNT(*) FROM scheduled_messages WHERE status='pending'")).fetchone())[0]
+        failed = (await (await db.execute("SELECT COUNT(*) FROM scheduled_messages WHERE status='failed'")).fetchone())[0]
+    uptime = time.time() - BOT_START_TIME
+    await ctx.send(
+        "```text\n"
+        f"Guilds: {len(bot.guilds)}\nUsers cached: {len(bot.users)}\nLatency: {bot.latency * 1000:.1f} ms\n"
+        f"Uptime: {uptime:.0f}s\nPending jobs: {pending}\nFailed jobs: {failed}\n"
+        f"Word pool: {len(RANDOM_WORDS):,}\n```"
+    )
+
+
+@dev.group(name="global", invoke_without_command=True, hidden=True)
+@developer_only()
+async def dev_global(ctx: commands.Context):
+    await ctx.send("Use list/get/set/reset.")
+
+
+@dev_global.command(name="list", hidden=True)
+@developer_only()
+async def dev_global_list(ctx: commands.Context):
+    lines = [f"{key} = {await get_global_setting(key)}" for key in GLOBAL_SETTING_DEFAULTS]
+    await ctx.send("```text\n" + "\n".join(lines) + "\n```")
+
+
+@dev_global.command(name="get", hidden=True)
+@developer_only()
+async def dev_global_get(ctx: commands.Context, key: str):
+    try:
+        await ctx.send(f"`{key}` = `{await get_global_setting(key)}`")
+    except ValueError as exc:
+        await ctx.send(str(exc))
+
+
+@dev_global.command(name="set", hidden=True)
+@developer_unlocked()
+async def dev_global_set(ctx: commands.Context, key: str, *, value: str):
+    if key not in GLOBAL_SETTING_DEFAULTS:
+        await ctx.send("Unknown global setting.")
+        return
+    try:
+        parsed = parse_setting_value(value, GLOBAL_SETTING_DEFAULTS[key])
+        parsed = validate_global_setting_value(key, parsed)
+        await set_global_setting(key, parsed)
+        if key.startswith("presence_"):
+            await apply_saved_presence()
+        if key == "scheduler_enabled":
+            bot.scheduler_wakeup.set()
+    except Exception as exc:
+        await ctx.send(f"Invalid value: {exc}")
+        return
+    await audit_dev_action(ctx.author.id, "global_set", target=key, details=str(parsed))
+    await ctx.send(f"`{key}` -> `{parsed}`")
+
+
+@dev_global.command(name="reset", hidden=True)
+@developer_unlocked()
+async def dev_global_reset(ctx: commands.Context, key: str):
+    if key not in GLOBAL_SETTING_DEFAULTS:
+        await ctx.send("Unknown global setting.")
+        return
+    async with aiosqlite.connect(DATABASE) as db:
+        await db.execute("DELETE FROM global_settings WHERE key=?", (key,))
+        await db.commit()
+    if key == "heavy_task_limit":
+        await heavy_limiter.set_limit(GLOBAL_SETTING_DEFAULTS[key])
+    if key.startswith("presence_"):
+        await apply_saved_presence()
+    await audit_dev_action(ctx.author.id, "global_reset", target=key)
+    await ctx.send(f"`{key}` reset to default.")
+
+
+@dev.group(name="server", invoke_without_command=True, hidden=True)
+@developer_only()
+async def dev_server(ctx: commands.Context):
+    await ctx.send("Use list/get/set/reset.")
+
+
+@dev_server.command(name="list", hidden=True)
+@developer_only()
+async def dev_server_list(ctx: commands.Context, guild_id: int):
+    guild = bot.get_guild(guild_id)
+    lines = [f"Server: {guild.name if guild else guild_id}"]
+    for key in SERVER_SETTING_DEFAULTS:
+        lines.append(f"{key} = {await get_server_setting(guild_id, key)}")
+    await ctx.send("```text\n" + "\n".join(lines) + "\n```")
+
+
+@dev_server.command(name="get", hidden=True)
+@developer_only()
+async def dev_server_get(ctx: commands.Context, guild_id: int, key: str):
+    try:
+        await ctx.send(f"`{guild_id}:{key}` = `{await get_server_setting(guild_id, key)}`")
+    except ValueError as exc:
+        await ctx.send(str(exc))
+
+
+@dev_server.command(name="set", hidden=True)
+@developer_unlocked()
+async def dev_server_set(ctx: commands.Context, guild_id: int, key: str, *, value: str):
+    if bot.get_guild(guild_id) is None:
+        await ctx.send("Bot is not in that server.")
+        return
+    if key not in SERVER_SETTING_DEFAULTS:
+        await ctx.send("Unknown server setting.")
+        return
+    try:
+        parsed = parse_setting_value(value, SERVER_SETTING_DEFAULTS[key])
+        parsed = validate_server_setting_value(key, parsed)
+        await set_server_setting(guild_id, key, parsed)
+    except Exception as exc:
+        await ctx.send(f"Invalid value: {exc}")
+        return
+    await audit_dev_action(ctx.author.id, "server_set", target=f"{guild_id}:{key}", details=str(parsed))
+    await ctx.send(f"`{guild_id}:{key}` -> `{parsed}`")
+
+
+@dev_server.command(name="reset", hidden=True)
+@developer_unlocked()
+async def dev_server_reset(ctx: commands.Context, guild_id: int, key: str):
+    if key not in SERVER_SETTING_DEFAULTS:
+        await ctx.send("Unknown server setting.")
+        return
+    async with aiosqlite.connect(DATABASE) as db:
+        await db.execute("DELETE FROM server_settings WHERE guild_id=? AND key=?", (guild_id, key))
+        await db.commit()
+    await audit_dev_action(ctx.author.id, "server_reset", target=f"{guild_id}:{key}")
+    await ctx.send(f"`{guild_id}:{key}` reset to default.")
+
+
+@dev.command(name="servers", hidden=True)
+@developer_only()
+async def dev_servers(ctx: commands.Context):
+    text = "\n".join(f"{g.id} | {g.name} | {g.member_count or '?'} members" for g in bot.guilds) or "No guilds."
+    if len(text) <= 1900:
+        await ctx.send(f"```text\n{text}\n```")
+    else:
+        await ctx.send(file=discord.File(io.BytesIO(text.encode()), filename="servers.txt"))
+
+
+@dev.command(name="guild_info", hidden=True)
+@developer_only()
+async def dev_guild_info(ctx: commands.Context, guild_id: int):
+    guild = bot.get_guild(guild_id)
+    if guild is None:
+        await ctx.send("Bot is not in that server.")
+        return
+    owner = guild.owner
+    text = (
+        f"Name: {guild.name}\nID: {guild.id}\nOwner: {owner} ({owner.id if owner else 'unknown'})\n"
+        f"Members: {guild.member_count}\nChannels: {len(guild.channels)}\nText channels: {len(guild.text_channels)}\n"
+        f"Voice channels: {len(guild.voice_channels)}\nRoles: {len(guild.roles)}\nEmojis: {len(guild.emojis)}\n"
+        f"Boosts: {guild.premium_subscription_count}\nVerification: {guild.verification_level}\nCreated: {guild.created_at.isoformat()}"
+    )
+    await ctx.send(f"```text\n{text}\n```")
+
+
+@dev.command(name="join_server", hidden=True)
+@developer_unlocked()
+async def dev_join_server(ctx: commands.Context, *, server: str):
+    """Create a zero-requested-permission guild-install link for a server invite or guild ID.
+
+    Discord does not allow bot accounts to redeem normal discord.gg invites. A human
+    with permission to add apps to the target guild must authorize the generated OAuth2
+    installation link.
+    """
+    target = server.strip().strip("<>")
+    if not target:
+        await ctx.send("Provide a Discord server invite link/code or a guild ID.")
+        return
+
+    guild_id = None
+    guild_name = None
+    member_count = None
+    source = "guild_id"
+
+    if target.isdigit():
+        try:
+            guild_id = int(target)
+        except ValueError:
+            guild_id = None
+    else:
+        source = "invite"
+        try:
+            invite = await bot.fetch_invite(target, with_counts=True)
+        except discord.NotFound:
+            await ctx.send("That server invite is invalid or expired.")
+            return
+        except discord.Forbidden:
+            await ctx.send("Discord refused access to that invite.")
+            return
+        except discord.HTTPException as exc:
+            await ctx.send(f"Could not inspect that invite: `{type(exc).__name__}`")
+            return
+
+        invite_guild = getattr(invite, "guild", None)
+        if invite_guild is None or getattr(invite_guild, "id", None) is None:
+            await ctx.send("That invite does not resolve to a guild that can be installed to.")
+            return
+
+        guild_id = int(invite_guild.id)
+        guild_name = getattr(invite_guild, "name", None)
+        member_count = getattr(invite, "approximate_member_count", None)
+
+    if guild_id is None or guild_id <= 0:
+        await ctx.send("Invalid guild ID or invite link.")
+        return
+
+    current = bot.get_guild(guild_id)
+    if current is not None:
+        await ctx.send(f"CALAMITY is already installed in `{current.name}` (`{current.id}`).")
+        return
+
+    if bot.user is None:
+        await ctx.send("The bot user is not ready yet. Try again after startup finishes.")
+        return
+
+    install_url = discord.utils.oauth_url(
+        bot.user.id,
+        permissions=discord.Permissions.none(),
+        guild=discord.Object(id=guild_id),
+        scopes=("bot", "applications.commands"),
+        disable_guild_select=True,
+    )
+
+    await audit_dev_action(
+        ctx.author.id,
+        "join_server_link",
+        target=str(guild_id),
+        details=f"source={source}; requested_permissions=0",
+    )
+
+    details = []
+    if guild_name:
+        details.append(f"Server: `{guild_name}`")
+    details.append(f"Guild ID: `{guild_id}`")
+    if member_count is not None:
+        details.append(f"Approx. members: `{member_count}`")
+
+    await ctx.send(
+        "\n".join(details)
+        + "\n\nDiscord bots cannot accept ordinary server invite links as normal users. "
+          "This link asks to install CALAMITY as a **bot member with 0 requested bot permissions**. "
+          "A person who is allowed to add apps/bots to that server must open and authorize it.\n\n"
+        + install_url
+        + "\n\nNote: `0 requested permissions` means CALAMITY receives no extra bot permissions from the install request; "
+          "it can still inherit anything the server's `@everyone` role grants."
+    )
+
+
+@dev.command(name="scheduler", hidden=True)
+@developer_only()
+async def dev_scheduler(ctx: commands.Context):
+    async with aiosqlite.connect(DATABASE) as db:
+        rows = await (await db.execute("SELECT status,COUNT(*) FROM scheduled_messages GROUP BY status")).fetchall()
+    values = dict(rows)
+    await ctx.send(
+        "```text\n"
+        f"pending = {values.get('pending',0)}\nrunning = {values.get('running',0)}\n"
+        f"failed = {values.get('failed',0)}\ncancelled = {values.get('cancelled',0)}\n```"
+    )
+
+
+@dev.command(name="job", hidden=True)
+@developer_only()
+async def dev_job(ctx: commands.Context, job_id: int):
+    async with aiosqlite.connect(DATABASE) as db:
+        db.row_factory = aiosqlite.Row
+        row = await (await db.execute("SELECT * FROM scheduled_messages WHERE id=?", (job_id,))).fetchone()
+    if row is None:
+        await ctx.send("Job not found.")
+        return
+    lines = []
+    for key in row.keys():
+        value = row[key]
+        if key == "interaction_token" and value:
+            value = "[REDACTED]"
+        if key == "message" and value and len(value) > 300:
+            value = value[:300] + "..."
+        lines.append(f"{key} = {value}")
+    text = "\n".join(lines)
+    if len(text) <= 1900:
+        await ctx.send(f"```text\n{text}\n```")
+    else:
+        await ctx.send(file=discord.File(io.BytesIO(text.encode()), filename=f"job_{job_id}.txt"))
+
+
+@dev.command(name="failed_jobs", hidden=True)
+@developer_only()
+async def dev_failed_jobs(ctx: commands.Context):
+    async with aiosqlite.connect(DATABASE) as db:
+        db.row_factory = aiosqlite.Row
+        rows = await (await db.execute(
+            "SELECT id,user_id,mode,attempts,last_error FROM scheduled_messages WHERE status='failed' ORDER BY id DESC LIMIT 25"
+        )).fetchall()
+    if not rows:
+        await ctx.send("No failed jobs.")
+        return
+    text = "\n\n".join(
+        f"#{r['id']} {r['mode']} user={r['user_id']} attempts={r['attempts']}\n{r['last_error']}" for r in rows
+    )
+    await ctx.send(f"```text\n{text[:1900]}\n```")
+
+
+@dev.command(name="retry_job", hidden=True)
+@developer_unlocked()
+async def dev_retry_job(ctx: commands.Context, job_id: int):
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute(
+            "UPDATE scheduled_messages SET status='pending',attempts=0,next_attempt=NULL,last_error=NULL,claimed_at=NULL WHERE id=? AND status='failed'",
+            (job_id,),
+        )
+        changed = cursor.rowcount == 1
+        await db.commit()
+    if changed:
+        bot.scheduler_wakeup.set()
+        await audit_dev_action(ctx.author.id, "retry_job", target=str(job_id))
+    await ctx.send(f"Job #{job_id} queued again." if changed else "Failed job not found.")
+
+
+@dev.command(name="retry_failed", hidden=True)
+@developer_unlocked()
+async def dev_retry_failed(ctx: commands.Context):
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute(
+            "UPDATE scheduled_messages SET status='pending',attempts=0,next_attempt=NULL,last_error=NULL,claimed_at=NULL WHERE status='failed'"
+        )
+        count = cursor.rowcount
+        await db.commit()
+    bot.scheduler_wakeup.set()
+    await audit_dev_action(ctx.author.id, "retry_failed", details=f"count={count}")
+    await ctx.send(f"Requeued {count} failed jobs.")
+
+
+@dev.command(name="run_job", hidden=True)
+@developer_unlocked()
+async def dev_run_job(ctx: commands.Context, job_id: int):
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute(
+            """
+            UPDATE scheduled_messages SET status='pending',run_at=?,next_attempt=NULL,attempts=0,claimed_at=NULL,last_error=NULL
+            WHERE id=? AND status IN ('pending','failed')
+            """,
+            (time.time(), job_id),
+        )
+        changed = cursor.rowcount == 1
+        await db.commit()
+    if changed:
+        bot.scheduler_wakeup.set()
+        await audit_dev_action(ctx.author.id, "run_job", target=str(job_id))
+    await ctx.send(f"Job #{job_id} queued immediately." if changed else "Job cannot currently be run.")
+
+
+@dev.command(name="cancel_job", hidden=True)
+@developer_unlocked()
+async def dev_cancel_job(ctx: commands.Context, job_id: int):
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute(
+            "UPDATE scheduled_messages SET status='cancelled',claimed_at=NULL WHERE id=? AND status IN ('pending','failed')",
+            (job_id,),
+        )
+        changed = cursor.rowcount == 1
+        await db.commit()
+    if changed:
+        bot.scheduler_wakeup.set()
+        await audit_dev_action(ctx.author.id, "cancel_job", target=str(job_id))
+    await ctx.send(f"Job #{job_id} cancelled." if changed else "Job not found or already running/completed.")
+
+
+@dev.command(name="clear_failed", hidden=True)
+@developer_unlocked()
+async def dev_clear_failed(ctx: commands.Context, token: str):
+    if not consume_dev_challenge(ctx.author.id, "clear_failed", token):
+        await ctx.send("Invalid or expired token. Run `!dev arm clear_failed` first.")
+        return
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute("DELETE FROM scheduled_messages WHERE status='failed'")
+        count = cursor.rowcount
+        await db.commit()
+    await audit_dev_action(ctx.author.id, "clear_failed", details=f"deleted={count}")
+    await ctx.send(f"Deleted {count} failed jobs.")
+
+
+@dev.command(name="reset_server", hidden=True)
+@developer_unlocked()
+async def dev_reset_server(ctx: commands.Context, guild_id: int, token: str):
+    if not consume_dev_challenge(ctx.author.id, "reset_server", token, guild_id):
+        await ctx.send(f"Invalid confirmation. Run `!dev arm reset_server {guild_id}` first.")
+        return
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute("DELETE FROM server_settings WHERE guild_id=?", (guild_id,))
+        count = cursor.rowcount
+        await db.commit()
+    await audit_dev_action(ctx.author.id, "reset_server", target=str(guild_id), details=f"removed={count}")
+    await ctx.send(f"Removed {count} custom server settings.")
+
+
+@dev.command(name="leave_guild", hidden=True)
+@developer_unlocked()
+async def dev_leave_guild(ctx: commands.Context, guild_id: int, token: str):
+    guild = bot.get_guild(guild_id)
+    if guild is None:
+        await ctx.send("Bot is not in that server.")
+        return
+    if not consume_dev_challenge(ctx.author.id, "leave_guild", token, guild_id):
+        await ctx.send(f"Invalid confirmation. Run `!dev arm leave_guild {guild_id}` first.")
+        return
+    name = guild.name
+    await audit_dev_action(ctx.author.id, "leave_guild", target=str(guild_id), details=name)
+    await guild.leave()
+    await ctx.send(f"Left `{name}`.")
+
+
+@dev.command(name="shutdown", hidden=True)
+@developer_unlocked()
+async def dev_shutdown(ctx: commands.Context, token: str):
+    if not consume_dev_challenge(ctx.author.id, "shutdown", token):
+        await ctx.send("Invalid or expired token. Run `!dev arm shutdown` first.")
+        return
+    await audit_dev_action(ctx.author.id, "shutdown")
+    await ctx.send("Shutting down.")
+    await bot.close()
+
+
+@dev.command(name="presence", hidden=True)
+@developer_unlocked()
+async def dev_presence(ctx: commands.Context, status: str = "online", activity_type: str = "playing", *, text: str = ""):
+    status = status.lower()
+    activity_type = activity_type.lower()
+    if status not in VALID_PRESENCE_STATUS:
+        await ctx.send("Status: online / idle / dnd / invisible")
+        return
+    try:
+        make_activity(activity_type, text)
+    except ValueError as exc:
+        await ctx.send(str(exc))
+        return
+    await set_global_setting("presence_status", status)
+    await set_global_setting("presence_type", activity_type)
+    await set_global_setting("presence_text", text)
+    await apply_saved_presence()
+    await audit_dev_action(ctx.author.id, "presence", details=f"{status}/{activity_type}/{text[:100]}")
+    await ctx.send(f"Presence updated: `{status}` / `{activity_type}` / `{text or '[none]'}`")
+
+
+@dev.command(name="maintenance", hidden=True)
+@developer_unlocked()
+async def dev_maintenance(ctx: commands.Context, state: str, *, reason: str = "Maintenance in progress."):
+    state = state.lower()
+    if state not in {"on", "off"}:
+        await ctx.send("Use `on` or `off`.")
+        return
+    enabled = state == "on"
+    await set_global_setting("maintenance", enabled)
+    if enabled:
+        await set_global_setting("maintenance_reason", reason)
+    await audit_dev_action(ctx.author.id, "maintenance", details=f"enabled={enabled}")
+    await ctx.send("Maintenance enabled." if enabled else "Maintenance disabled.")
+
+
+@dev.command(name="audit", hidden=True)
+@developer_only()
+async def dev_audit(ctx: commands.Context, limit: int = 20):
+    limit = max(1, min(limit, 100))
+    async with aiosqlite.connect(DATABASE) as db:
+        db.row_factory = aiosqlite.Row
+        rows = await (await db.execute("SELECT * FROM dev_audit ORDER BY id DESC LIMIT ?", (limit,))).fetchall()
+    if not rows:
+        await ctx.send("No developer audit entries.")
+        return
+    text = "\n".join(
+        f"#{r['id']} dev={r['developer_id']} {r['action']} target={r['target']} success={bool(r['success'])}" for r in rows
+    )
+    if len(text) <= 1900:
+        await ctx.send(f"```text\n{text}\n```")
+    else:
+        await ctx.send(file=discord.File(io.BytesIO(text.encode()), filename="dev_audit.txt"))
+
+
+@dev.command(name="commands", hidden=True)
+@developer_only()
+async def dev_commands(ctx: commands.Context):
+    lines = sorted(command.qualified_name for command in bot.tree.walk_commands())
+    text = f"Total application commands: {len(lines)}\n\n" + "\n".join(lines)
+    if len(text) <= 1900:
+        await ctx.send(f"```text\n{text}\n```")
+    else:
+        await ctx.send(file=discord.File(io.BytesIO(text.encode()), filename="commands.txt"))
+
+
+@dev.command(name="validate", hidden=True)
+@developer_only()
+async def dev_validate(ctx: commands.Context):
+    try:
+        startup_self_check(bot.tree)
+    except Exception as exc:
+        await ctx.send(f"Validation FAILED:\n`{exc}`")
+        return
+    await ctx.send("Startup/command-tree validation passed.")
+
+
+@dev.command(name="sync", hidden=True)
+@developer_unlocked()
+async def dev_sync(ctx: commands.Context):
+    try:
+        startup_self_check(bot.tree)
+        synced = await bot.tree.sync()
+    except Exception as exc:
+        await ctx.send(f"Sync failed:\n`{exc}`")
+        return
+    await audit_dev_action(ctx.author.id, "sync", details=f"roots={len(synced)}")
+    await ctx.send(f"Synced {len(synced)} root commands.")
+
+
+@dev.command(name="export_settings", hidden=True)
+@developer_only()
+async def dev_export_settings(ctx: commands.Context):
+    result: dict[str, Any] = {"global": {}, "servers": {}}
+    for key in GLOBAL_SETTING_DEFAULTS:
+        result["global"][key] = await get_global_setting(key)
+    for guild in bot.guilds:
+        settings = {key: await get_server_setting(guild.id, key) for key in SERVER_SETTING_DEFAULTS}
+        result["servers"][str(guild.id)] = {"name": guild.name, "settings": settings}
+    raw = json.dumps(result, ensure_ascii=False, indent=2).encode()
+    await ctx.send(file=discord.File(io.BytesIO(raw), filename="bot_settings.json"))
+
+
+@dev.command(name="wordstats", hidden=True)
+@developer_only()
+async def dev_wordstats(ctx: commands.Context):
+    lengths = collections.Counter(map(len, RANDOM_WORDS))
+    await ctx.send(
+        "```text\n"
+        f"Words: {len(RANDOM_WORDS)}\nShortest: {min(map(len,RANDOM_WORDS))}\nLongest: {max(map(len,RANDOM_WORDS))}\n"
+        f"Unique: {len(set(w.casefold() for w in RANDOM_WORDS))}\nLengths: {dict(sorted(lengths.items()))}\n```"
+    )
+
+
+@dev.command(name="dependencies", hidden=True)
+@developer_only()
+async def dev_dependencies(ctx: commands.Context):
+    status = dependency_status()
+    text = "\n".join(f"{name:<15} {'OK' if available else 'MISSING'}" for name, available in status.items())
+    await ctx.send(f"```text\n{text}\n```")
+
+
+# ============================================================
+# RESPONSE SETTINGS COMMANDS
+# ============================================================
+
+RESPONSE_MODE_CHOICES = [
+    app_commands.Choice(name="1 - Private (default)", value=RESPONSE_MODE_PRIVATE),
+    app_commands.Choice(name="2 - Public reply", value=RESPONSE_MODE_PUBLIC),
+    app_commands.Choice(name="3 - '<user> says:' detached message", value=RESPONSE_MODE_RELAY),
+    app_commands.Choice(name="4 - Anonymous detached message", value=RESPONSE_MODE_ANONYMOUS),
+]
+
+
+async def _response_status_text(interaction: discord.Interaction) -> str:
+    requested = await get_user_response_mode(interaction.user.id)
+    anonymous_enabled = (
+        True
+        if interaction.guild_id is None
+        else await get_server_anonymous_enabled(interaction.guild_id)
+    )
+
+    effective = requested
+    if (
+        requested == RESPONSE_MODE_ANONYMOUS
+        and interaction.guild_id is not None
+        and not anonymous_enabled
+    ):
+        effective = RESPONSE_MODE_PRIVATE
+
+    location = (
+        "DM/private context"
+        if interaction.guild_id is None
+        else f"server {interaction.guild_id}"
+    )
+
+    return (
+        f"Saved mode: **{requested} - {RESPONSE_MODE_NAMES[requested]}**\n"
+        f"Effective here: **{effective} - {RESPONSE_MODE_NAMES[effective]}**\n"
+        f"Context: `{location}`\n"
+        f"Anonymous allowed here: **{'yes' if anonymous_enabled else 'no'}**"
+    )
+
+
+@bot.tree.command(
+    name="response",
+    description="Set or show how CALAMITY returns your command results.",
+)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.choices(mode=RESPONSE_MODE_CHOICES)
+async def response_command(
+    interaction: discord.Interaction,
+    mode: Optional[app_commands.Choice[int]] = None,
+):
+    # /response with no option is deliberately useful: it shows the current
+    # setting. Selecting a mode updates the persistent per-user preference.
+    if mode is None:
+        await routed_send(
+            interaction,
+            await _response_status_text(interaction),
+            force_private=True,
+        )
+        return
+
+    selected = int(mode.value)
+    await set_user_response_mode(interaction.user.id, selected)
+
+    # Clear any interaction-local cache so this invocation immediately reflects
+    # the newly saved value rather than a value resolved earlier in the pipeline.
+    interaction.extras.pop("_calamity_response_mode", None)
+    interaction.extras.pop("_calamity_requested_response_mode", None)
+
+    note = ""
+    if selected in {RESPONSE_MODE_PUBLIC, RESPONSE_MODE_RELAY, RESPONSE_MODE_ANONYMOUS}:
+        note += (
+            "\nWarning: this mode can expose command output such as generated "
+            "passwords, keys, decrypted text, notes, or files."
+        )
+
+    if selected == RESPONSE_MODE_ANONYMOUS and _is_private_channel_interaction(interaction):
+        note += (
+            "\nIn a DM/GDM with other users, CALAMITY can hide your name in the "
+            "message content, but Discord may still expose interaction metadata "
+            "showing who invoked the slash command."
+        )
+
+    if selected == RESPONSE_MODE_ANONYMOUS and interaction.guild_id is not None:
+        enabled = await get_server_anonymous_enabled(interaction.guild_id)
+        if not enabled:
+            note += (
+                "\nAnonymous responses are disabled by this server's administrators, "
+                "so mode 4 will fall back to private here until enabled."
+            )
+
+    await routed_send(
+        interaction,
+        f"Response mode set to **{selected} - {RESPONSE_MODE_NAMES[selected]}**.{note}",
+        force_private=True,
+    )
+
+
+@bot.tree.command(
+    name="response_anonymous",
+    description="Enable or disable anonymous command responses in this server.",
+)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.default_permissions(manage_guild=True)
+async def response_anonymous_admin(
+    interaction: discord.Interaction,
+    enabled: bool,
+):
+    if interaction.guild is None or interaction.guild_id is None:
+        await routed_send(
+            interaction,
+            "Anonymous mode is always available in DMs.",
+            force_private=True,
+        )
+        return
+
+    if not getattr(interaction.permissions, "manage_guild", False):
+        await routed_send(
+            interaction,
+            "You need **Manage Server** to change the anonymous-response setting.",
+            force_private=True,
+        )
+        return
+
+    await set_server_anonymous_enabled(interaction.guild_id, enabled)
+    await routed_send(
+        interaction,
+        f"Anonymous command responses are now **{'enabled' if enabled else 'disabled'}** in this server.",
+        force_private=True,
+    )
+
+
+# ============================================================
+# PUBLIC ROOT COMMANDS
+# ============================================================
+
+@bot.tree.command(name="word", description="Get a random word.")
+async def word_command(interaction: discord.Interaction):
+    if is_bot_developer(interaction.user.id):
+        guild_text = f"{interaction.guild.name} ({interaction.guild.id})" if interaction.guild else "Direct Message"
+        await routed_send(interaction, 
+            "**Developer controls**\n\n"
+            f"Context: `{guild_text}`\nWord pool: `{len(RANDOM_WORDS):,}`\n\n"
+            "**Security**\n`!dev unlock <PIN>`\n`!dev lock`\n`!dev session`\n`!dev arm <action> [target]`\n`!dev audit [count]`\n\n"
+            "**Bot**\n`!dev status`\n`!dev presence ...`\n`!dev maintenance ...`\n`!dev shutdown <token>`\n\n"
+            "**Servers**\n`!dev servers`\n`!dev guild_info <id>`\n`!dev join_server <invite-or-guild-id>`\n`!dev server list/get/set/reset ...`\n"
+            "`!dev reset_server <id> <token>`\n`!dev leave_guild <id> <token>`\n\n"
+            "**Scheduler**\n`!dev scheduler`\n`!dev job <id>`\n`!dev run_job <id>`\n`!dev cancel_job <id>`\n"
+            "`!dev failed_jobs`\n`!dev retry_job <id>`\n`!dev retry_failed`\n`!dev clear_failed <token>`\n\n"
+            "**Diagnostics**\n`!dev commands`\n`!dev validate`\n`!dev selftest`\n`!dev sync`\n`!dev dependencies`\n`!dev export_settings`",
+            force_private=True,
+        )
+        return
+    remaining = check_word_cooldown(interaction.user.id)
+    if remaining > 0:
+        await routed_send(interaction, f"Try again in {remaining:.1f}s.", ephemeral=True)
+        return
+    await routed_send(interaction, secrets.choice(RANDOM_WORDS))
+
+
+@bot.tree.command(name="ping", description="Show bot and Discord latency.")
+async def ping(interaction: discord.Interaction):
+    started = time.perf_counter()
+    await routed_send(interaction, "Checking...", ephemeral=True)
+    response_ms = (time.perf_counter() - started) * 1000
+    await routed_edit_original(interaction, 
+        content=f"WebSocket: **{bot.latency * 1000:.1f} ms**\nInteraction response: **{response_ms:.1f} ms**"
+    )
+
+
+@bot.tree.command(name="hello", description="Say hello.")
+async def hello(interaction: discord.Interaction):
+    await routed_send(interaction, f"Hello, {interaction.user.mention}!", ephemeral=True)
+
+
+@bot.tree.command(name="dm_test", description="Test persistent DM delivery from CALAMITY.")
+async def dm_test(interaction: discord.Interaction):
+    try:
+        dm = await resolve_user_bot_dm(interaction)
+        sent = await dm.send(
+            "DM test successful. Persistent DM delivery is working.",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), ephemeral=True)
+        return
+    except discord.Forbidden:
+        await routed_send(interaction, 
+            "Discord blocked the DM. Open a direct message with CALAMITY and try again.",
+            ephemeral=True,
+        )
+        return
+    except discord.HTTPException as exc:
+        await routed_send(interaction, 
+            f"Discord could not send the DM: {exc}",
+            ephemeral=True,
+        )
+        return
+
+    await routed_send(interaction, 
+        f"Persistent DM access works. Test message ID: `{sent.id}`.",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="say", description="Make the bot say text in the current channel.")
+async def say(interaction: discord.Interaction, text: app_commands.Range[str, 1, 1850]):
+    await routed_send(interaction, text, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(name="choose", description="Choose randomly from comma-separated options.")
+async def choose(interaction: discord.Interaction, options: str):
+    values = [v.strip() for v in options.split(",") if v.strip()]
+    if len(values) < 2:
+        await routed_send(interaction, "Provide at least two comma-separated options.", ephemeral=True)
+        return
+    await routed_send(interaction, secrets.choice(values))
+
+
+@bot.tree.command(name="roll", description="Roll dice using NdM notation, e.g. 2d6.")
+async def roll(interaction: discord.Interaction, dice: str = "1d6"):
+    match = re.fullmatch(r"(\d{1,2})d(\d{1,6})", dice.lower().strip())
+    if not match:
+        await routed_send(interaction, "Use NdM notation, e.g. 2d6.", ephemeral=True)
+        return
+    count, sides = map(int, match.groups())
+    if not 1 <= count <= 50 or not 2 <= sides <= 1_000_000:
+        await routed_send(interaction, "Dice limits: 1-50 dice, 2-1,000,000 sides.", ephemeral=True)
+        return
+    values = [secrets.randbelow(sides) + 1 for _ in range(count)]
+    await routed_send(interaction, f"{values} | total = **{sum(values)}**")
+
+
+@bot.tree.command(name="coinflip", description="Flip a coin.")
+async def coinflip(interaction: discord.Interaction):
+    await routed_send(interaction, secrets.choice(("Heads", "Tails")))
+
+
+@bot.tree.command(name="random_number", description="Generate a random integer in a range.")
+async def random_number(interaction: discord.Interaction, minimum: int, maximum: int):
+    if minimum > maximum:
+        minimum, maximum = maximum, minimum
+    if maximum - minimum > 10**18:
+        await routed_send(interaction, "Range is too large.", ephemeral=True)
+        return
+    await routed_send(interaction, str(minimum + secrets.randbelow(maximum - minimum + 1)))
+
+
+@bot.tree.command(name="password", description="Generate a cryptographically random password.")
+async def password_command(interaction: discord.Interaction, length: app_commands.Range[int, 8, 256] = 24):
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+"
+    password = "".join(secrets.choice(alphabet) for _ in range(length))
+    await routed_send(interaction, f"```text\n{password}\n```", ephemeral=True)
+
+
+@bot.tree.command(name="uuid", description="Generate a UUID4.")
+async def uuid_command(interaction: discord.Interaction):
+    await routed_send(interaction, str(uuid_module.uuid4()), ephemeral=True)
+
+
+@bot.tree.command(name="timestamp", description="Create a Discord timestamp from a date/time.")
+async def timestamp_command(interaction: discord.Interaction, when: str):
+    try:
+        tz = await get_effective_timezone(interaction.guild_id)
+        run_at = parse_when_value(when, tz)
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), ephemeral=True)
+        return
+    unix = int(run_at)
+    await routed_send(interaction, f"`<t:{unix}:F>` -> <t:{unix}:F>\n`<t:{unix}:R>` -> <t:{unix}:R>", ephemeral=True)
+
+
+@bot.tree.command(name="url_encode", description="Percent-encode text for URLs.")
+async def url_encode(interaction: discord.Interaction, text: str):
+    await send_text_result(interaction, urllib.parse.quote(text, safe=""))
+
+
+@bot.tree.command(name="url_decode", description="Decode percent-encoded text.")
+async def url_decode(interaction: discord.Interaction, text: str):
+    await send_text_result(interaction, urllib.parse.unquote(text))
+
+
+@bot.tree.command(name="reverse", description="Reverse text.")
+async def reverse(interaction: discord.Interaction, text: str):
+    await send_text_result(interaction, text[::-1])
+
+
+@bot.tree.command(name="upper", description="Convert text to uppercase.")
+async def upper(interaction: discord.Interaction, text: str):
+    await send_text_result(interaction, text.upper())
+
+
+@bot.tree.command(name="lower", description="Convert text to lowercase.")
+async def lower(interaction: discord.Interaction, text: str):
+    await send_text_result(interaction, text.lower())
+
+
+@bot.tree.command(name="length", description="Count characters, words and UTF-8 bytes.")
+async def length_command(interaction: discord.Interaction, text: str):
+    await routed_send(interaction, 
+        f"Characters: **{len(text)}**\nWords: **{len(text.split())}**\nUTF-8 bytes: **{len(text.encode('utf-8'))}**",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="avatar", description="Show a user's avatar.")
+async def avatar(interaction: discord.Interaction, user: Optional[discord.User] = None):
+    user = user or interaction.user
+    await routed_send(interaction, user.display_avatar.url, ephemeral=True)
+
+
+@bot.tree.command(name="user_id", description="Show a user's ID.")
+async def user_id(interaction: discord.Interaction, user: Optional[discord.User] = None):
+    user = user or interaction.user
+    await routed_send(interaction, str(user.id), ephemeral=True)
+
+
+@bot.tree.command(name="channel_id", description="Show the current channel ID.")
+async def channel_id(interaction: discord.Interaction):
+    await routed_send(interaction, str(interaction.channel_id), ephemeral=True)
+
+
+@bot.tree.command(name="uptime", description="Show bot uptime.")
+async def uptime(interaction: discord.Interaction):
+    seconds = int(time.time() - BOT_START_TIME)
+    days, seconds = divmod(seconds, 86400)
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    await routed_send(interaction, f"{days}d {hours}h {minutes}m {seconds}s", ephemeral=True)
+
+
+@bot.tree.command(name="bot_status", description="Show current bot status.")
+async def bot_status(interaction: discord.Interaction):
+    async with aiosqlite.connect(DATABASE) as db:
+        pending = (await (await db.execute("SELECT COUNT(*) FROM scheduled_messages WHERE status='pending'")).fetchone())[0]
+    uptime_s = max(0, int(time.time() - BOT_START_TIME))
+    hours, remainder = divmod(uptime_s, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    embed = discord.Embed(title="Bot status")
+    embed.add_field(name="Latency", value=f"{bot.latency * 1000:.1f} ms")
+    embed.add_field(name="Uptime", value=f"{hours}h {minutes}m {seconds}s")
+    embed.add_field(name="Servers", value=str(len(bot.guilds)))
+    embed.add_field(name="Pending jobs", value=str(pending))
+    embed.add_field(name="Word pool", value=f"{len(RANDOM_WORDS):,}")
+    if hasattr(interaction, "filesize_limit"):
+        embed.add_field(name="Upload limit", value=f"{interaction.filesize_limit / 1024 / 1024:.1f} MB")
+    await routed_send(interaction, embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="permissions", description="Show your and the bot's permissions in this channel.")
+async def permissions_command(interaction: discord.Interaction):
+    if interaction.guild is None:
+        await routed_send(interaction, "This command is for servers.", ephemeral=True)
+        return
+    important = [
+        "view_channel", "send_messages", "embed_links", "attach_files", "read_message_history",
+        "manage_messages", "manage_channels", "manage_roles", "kick_members", "ban_members",
+    ]
+    lines = []
+    for permission in important:
+        lines.append(
+            f"{permission:<22} user={str(getattr(interaction.permissions, permission, False)):<5} "
+            f"bot={str(getattr(interaction.app_permissions, permission, False)):<5}"
+        )
+    await send_text_result(interaction, "\n".join(lines), filename="permissions.txt")
+
+
+@bot.tree.command(name="userinfo", description="Show basic information about a user.")
+async def userinfo(interaction: discord.Interaction, user: Optional[discord.User] = None):
+    user = user or interaction.user
+    embed = discord.Embed(title=str(user))
+    embed.set_thumbnail(url=user.display_avatar.url)
+    embed.add_field(name="ID", value=str(user.id), inline=False)
+    embed.add_field(name="Created", value=discord.utils.format_dt(user.created_at, "F"), inline=False)
+    await routed_send(interaction, embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="serverinfo", description="Show basic server information.")
+async def serverinfo(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None:
+        await routed_send(interaction, "This command is for servers.", ephemeral=True)
+        return
+    embed = discord.Embed(title=guild.name)
+    embed.add_field(name="ID", value=str(guild.id))
+    embed.add_field(name="Members", value=str(guild.member_count or "Unknown"))
+    embed.add_field(name="Channels", value=str(len(guild.channels)))
+    embed.add_field(name="Roles", value=str(len(guild.roles)))
+    embed.add_field(name="Created", value=discord.utils.format_dt(guild.created_at, "F"), inline=False)
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    await routed_send(interaction, embed=embed, ephemeral=True)
+
+
+# ============================================================
+# SCHEDULER COMMANDS
+# ============================================================
+
+async def resolve_user_bot_dm(
+    interaction: discord.Interaction,
+):
+    """Return the persistent one-to-one DM channel between the caller and the bot."""
+
+    user = interaction.user
+    dm = getattr(user, "dm_channel", None)
+
+    if dm is None:
+        try:
+            dm = await user.create_dm()
+        except discord.Forbidden as exc:
+            raise ValueError(
+                "Discord would not let CALAMITY open a DM with you. "
+                "Open CALAMITY's profile, start a DM, then try again."
+            ) from exc
+        except discord.HTTPException as exc:
+            raise ValueError(
+                "CALAMITY could not open your DM channel right now. Try again shortly."
+            ) from exc
+
+    return dm
+
+
+async def resolve_persistent_interaction_channel(
+    interaction: discord.Interaction,
+):
+    """Resolve a channel the bot can use after the interaction token expires.
+
+    Guild channels require a real bot installation and normal channel access. A
+    direct DM with CALAMITY is also persistent. A PRIVATE_CHANNEL (friend DM/GDM)
+    is deliberately *not* resolved here because it must use the short-lived
+    interaction webhook instead of being silently redirected to CALAMITY's DM.
+    """
+
+    if interaction.guild is not None:
+        channel = interaction.channel
+        if channel is None or not hasattr(channel, "send"):
+            raise ValueError("This server channel cannot be used for persistent bot messages.")
+
+        bot_member = interaction.guild.me
+        if bot_member is None:
+            raise ValueError(
+                "CALAMITY is not installed as a bot in this server. Add the bot to "
+                "the server before using persistent channel messages."
+            )
+
+        if hasattr(channel, "permissions_for"):
+            permissions = channel.permissions_for(bot_member)
+            if not getattr(permissions, "view_channel", False):
+                raise ValueError("The bot cannot view this channel.")
+            if isinstance(channel, discord.Thread):
+                if not getattr(permissions, "send_messages_in_threads", False):
+                    raise ValueError("The bot cannot send messages in this thread.")
+            elif not getattr(permissions, "send_messages", False):
+                raise ValueError("The bot cannot send messages in this channel.")
+
+        return channel, "channel"
+
+    if _is_private_channel_interaction(interaction):
+        raise ValueError(
+            "This shared private chat must use same-chat interaction delivery rather "
+            "than CALAMITY's one-to-one DM."
+        )
+
+    dm = await resolve_user_bot_dm(interaction)
+    return dm, "dm"
+
+
+async def send_persistent_interaction_message(
+    interaction: discord.Interaction,
+    content: str,
+):
+    channel, delivery = await resolve_persistent_interaction_channel(interaction)
+    try:
+        sent = await channel.send(
+            content,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except discord.Forbidden as exc:
+        raise ValueError(
+            "Discord denied normal message access to this channel. Check that the bot "
+            "is installed here and can View Channel + Send Messages."
+        ) from exc
+    except discord.HTTPException as exc:
+        raise ValueError(f"Discord could not create the message: {exc}") from exc
+    return sent, delivery
+
+
+def _same_chat_job_deadline(interaction: discord.Interaction, run_at: float) -> float:
+    """Validate a friend-DM/GDM job against Discord's interaction-token lifetime."""
+
+    delay = run_at - time.time()
+    if delay > PRIVATE_SAME_CHAT_REMINDER_MAX_SECONDS:
+        raise ValueError(
+            "In a DM/GDM with another person, Discord only keeps the interaction "
+            "webhook usable for 15 minutes. Same-chat schedule/edit/reveal/delete "
+            "jobs are therefore limited to 13 minutes. Use a shorter delay."
+        )
+
+    expires_at = interaction.expires_at.timestamp()
+    if run_at >= expires_at - 30:
+        raise ValueError(
+            "That time is too close to Discord's interaction expiry. Use a slightly shorter delay."
+        )
+    return expires_at
+
+
+async def _private_job_ack_start(interaction: discord.Interaction) -> None:
+    """Create a private acknowledgement before a visible shared-DM follow-up."""
+
+    if interaction.response.is_done():
+        return
+    await interaction.response.send_message(
+        "Creating job…",
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+async def _private_job_ack_finish(interaction: discord.Interaction, content: str) -> None:
+    """Keep scheduler bookkeeping private regardless of /response mode."""
+
+    try:
+        if interaction.response.is_done():
+            await interaction.edit_original_response(
+                content=content,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        else:
+            await interaction.response.send_message(
+                content,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+    except (discord.NotFound, discord.HTTPException):
+        # Last-resort private follow-up.
+        try:
+            await interaction.followup.send(
+                content,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            pass
+
+
+async def _shared_private_visible_content(
+    interaction: discord.Interaction,
+    content: str,
+) -> str:
+    """Apply relay naming to scheduler content while leaving anonymous/public raw."""
+
+    mode = await get_effective_response_mode(interaction)
+    if mode == RESPONSE_MODE_RELAY:
+        return _decorate_relay_content(interaction, content)
+    return str(content)
+
+
+async def _use_shared_private_job(interaction: discord.Interaction) -> bool:
+    """Use the friend DM/GDM for modes 2-4; mode 1 remains private in bot DM."""
+
+    if not _is_private_channel_interaction(interaction):
+        return False
+    return await get_effective_response_mode(interaction) != RESPONSE_MODE_PRIVATE
+
+
+async def _create_shared_private_followup(
+    interaction: discord.Interaction,
+    content: str,
+):
+    """Post the actual message in the friend DM/GDM, not in CALAMITY's DM."""
+
+    await _private_job_ack_start(interaction)
+    visible = await _shared_private_visible_content(interaction, content)
+    try:
+        return await interaction.followup.send(
+            visible,
+            ephemeral=False,
+            wait=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        raise ValueError(f"Discord could not post the same-chat message: {exc}") from exc
+
+
+@bot.tree.command(name="schedule", description="Schedule a message in the current chat when possible.")
+async def schedule_command(
+    interaction: discord.Interaction,
+    when: str,
+    message: app_commands.Range[str, 1, 2000],
+):
+    try:
+        tz = await get_effective_timezone(interaction.guild_id)
+        run_at = parse_when_value(when, tz)
+
+        if await _use_shared_private_job(interaction):
+            expires_at = _same_chat_job_deadline(interaction, run_at)
+            visible = await _shared_private_visible_content(interaction, message)
+            job_id = await create_scheduled_job(
+                user_id=interaction.user.id,
+                channel_id=interaction.channel_id or 0,
+                message=visible,
+                run_at=run_at,
+                mode="interaction_followup",
+                delivery_context="interaction",
+                interaction_token=interaction.token,
+                interaction_application_id=interaction.application_id,
+                interaction_expires_at=expires_at,
+            )
+        else:
+            if _is_private_channel_interaction(interaction):
+                # Response mode 1: keep the scheduled result private in the user's
+                # one-to-one CALAMITY DM instead of exposing it to the shared chat.
+                job_id = await create_scheduled_job(
+                    user_id=interaction.user.id,
+                    channel_id=0,
+                    message=message,
+                    run_at=run_at,
+                    mode="long_dm",
+                    delivery_context="dm",
+                )
+            else:
+                channel, delivery = await resolve_persistent_interaction_channel(interaction)
+                job_id = await create_scheduled_job(
+                    user_id=interaction.user.id,
+                    channel_id=0 if delivery == "dm" else channel.id,
+                    message=message,
+                    run_at=run_at,
+                    mode="send",
+                    delivery_context=delivery,
+                )
+
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), force_private=True)
+        return
+
+    await _private_job_ack_finish(
+        interaction,
+        f"Scheduled job `{job_id}` for <t:{int(run_at)}:F> (<t:{int(run_at)}:R>).",
+    )
+
+
+@bot.tree.command(name="schedule_long", description="Schedule a persistent DM reminder.")
+async def schedule_long(
+    interaction: discord.Interaction,
+    when: str,
+    message: app_commands.Range[str, 1, 2000],
+):
+    try:
+        tz = await get_effective_timezone(interaction.guild_id)
+        run_at = parse_when_value(when, tz)
+        job_id = await create_scheduled_job(
+            user_id=interaction.user.id,
+            channel_id=0,
+            message=message,
+            run_at=run_at,
+            mode="long_dm",
+            delivery_context="dm",
+        )
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), force_private=True)
+        return
+    await routed_send(
+        interaction,
+        f"Persistent DM job `{job_id}` scheduled for <t:{int(run_at)}:F>.",
+        force_private=True,
+    )
+
+
+REMINDER_DELIVERY_CHOICES = [
+    app_commands.Choice(name="Bot DM (persistent, default)", value="bot_dm"),
+    app_commands.Choice(name="Same chat", value="same_chat"),
+]
+
+# Discord interaction tokens last 15 minutes. Leave a two-minute safety margin
+# for scheduling/clock skew/retries when same-chat is a friend DM or GDM.
+PRIVATE_SAME_CHAT_REMINDER_MAX_SECONDS = 13 * 60
+
+
+@bot.tree.command(name="remindme", description="Schedule a reminder in your bot DM or the current chat.")
+@app_commands.choices(delivery=REMINDER_DELIVERY_CHOICES)
+async def remindme(
+    interaction: discord.Interaction,
+    when: str,
+    reminder: app_commands.Range[str, 1, 2000],
+    delivery: Optional[app_commands.Choice[str]] = None,
+):
+    selected_delivery = delivery.value if delivery is not None else "bot_dm"
+
+    try:
+        tz = await get_effective_timezone(interaction.guild_id)
+        run_at = parse_when_value(when, tz)
+
+        if selected_delivery == "bot_dm":
+            job_id = await create_scheduled_job(
+                user_id=interaction.user.id,
+                channel_id=0,
+                message=reminder,
+                run_at=run_at,
+                mode="long_dm",
+                delivery_context="dm",
+            )
+            destination_text = "your CALAMITY DM"
+
+        elif selected_delivery == "same_chat":
+            if interaction.guild is not None and _guild_can_detach_response(interaction):
+                channel = interaction.channel
+                if channel is None:
+                    raise ValueError("The current channel could not be resolved.")
+                job_id = await create_scheduled_job(
+                    user_id=interaction.user.id,
+                    channel_id=channel.id,
+                    message=reminder,
+                    run_at=run_at,
+                    mode="send",
+                    delivery_context="channel",
+                )
+                destination_text = "this channel"
+
+            elif interaction.guild is None and not _is_private_channel_interaction(interaction):
+                job_id = await create_scheduled_job(
+                    user_id=interaction.user.id,
+                    channel_id=0,
+                    message=reminder,
+                    run_at=run_at,
+                    mode="long_dm",
+                    delivery_context="dm",
+                )
+                destination_text = "this DM"
+
+            else:
+                expires_at = _same_chat_job_deadline(interaction, run_at)
+                visible = await _shared_private_visible_content(interaction, reminder)
+                job_id = await create_scheduled_job(
+                    user_id=interaction.user.id,
+                    channel_id=interaction.channel_id or 0,
+                    message=visible,
+                    run_at=run_at,
+                    mode="interaction_followup",
+                    delivery_context="interaction",
+                    interaction_token=interaction.token,
+                    interaction_application_id=interaction.application_id,
+                    interaction_expires_at=expires_at,
+                )
+                destination_text = "this chat"
+
+        else:
+            raise ValueError("Unknown reminder delivery mode.")
+
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), force_private=True)
+        return
+
+    await routed_send(
+        interaction,
+        f"Reminder `{job_id}` set for <t:{int(run_at)}:R> in **{destination_text}**.",
+        force_private=True,
+    )
+
+
+@bot.tree.command(name="reveal", description="Post a placeholder and reveal it later in the same chat when possible.")
+async def reveal(
+    interaction: discord.Interaction,
+    when: str,
+    message: app_commands.Range[str, 1, 2000],
+):
+    try:
+        tz = await get_effective_timezone(interaction.guild_id)
+        run_at = parse_when_value(when, tz)
+
+        if await _use_shared_private_job(interaction):
+            expires_at = _same_chat_job_deadline(interaction, run_at)
+            sent = await _create_shared_private_followup(
+                interaction,
+                "[This message will be revealed later]",
+            )
+            final_content = await _shared_private_visible_content(interaction, message)
+            job_id = await create_scheduled_job(
+                user_id=interaction.user.id,
+                channel_id=interaction.channel_id or 0,
+                message=final_content,
+                run_at=run_at,
+                mode="interaction_edit",
+                target_message_id=sent.id,
+                delivery_context="interaction",
+                interaction_token=interaction.token,
+                interaction_application_id=interaction.application_id,
+                interaction_expires_at=expires_at,
+            )
+        else:
+            if _is_private_channel_interaction(interaction):
+                dm = await resolve_user_bot_dm(interaction)
+                try:
+                    sent = await dm.send(
+                        "[This message will be revealed later]",
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except (discord.Forbidden, discord.HTTPException) as exc:
+                    raise ValueError(f"Discord could not create the private DM message: {exc}") from exc
+                delivery = "dm"
+            else:
+                sent, delivery = await send_persistent_interaction_message(
+                    interaction,
+                    "[This message will be revealed later]",
+                )
+            job_id = await create_scheduled_job(
+                user_id=interaction.user.id,
+                channel_id=0 if delivery == "dm" else sent.channel.id,
+                message=message,
+                run_at=run_at,
+                mode="edit",
+                target_message_id=sent.id,
+                delivery_context=delivery,
+            )
+
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), force_private=True)
+        return
+
+    await _private_job_ack_finish(interaction, f"Reveal job `{job_id}` created.")
+
+
+@bot.tree.command(name="delete_after", description="Send a message in the current chat and delete it later when possible.")
+async def delete_after(
+    interaction: discord.Interaction,
+    when: str,
+    message: app_commands.Range[str, 1, 2000],
+):
+    try:
+        tz = await get_effective_timezone(interaction.guild_id)
+        run_at = parse_when_value(when, tz)
+
+        if await _use_shared_private_job(interaction):
+            expires_at = _same_chat_job_deadline(interaction, run_at)
+            sent = await _create_shared_private_followup(interaction, message)
+            job_id = await create_scheduled_job(
+                user_id=interaction.user.id,
+                channel_id=interaction.channel_id or 0,
+                message="",
+                run_at=run_at,
+                mode="interaction_delete",
+                target_message_id=sent.id,
+                delivery_context="interaction",
+                interaction_token=interaction.token,
+                interaction_application_id=interaction.application_id,
+                interaction_expires_at=expires_at,
+            )
+        else:
+            if _is_private_channel_interaction(interaction):
+                dm = await resolve_user_bot_dm(interaction)
+                try:
+                    sent = await dm.send(message, allowed_mentions=discord.AllowedMentions.none())
+                except (discord.Forbidden, discord.HTTPException) as exc:
+                    raise ValueError(f"Discord could not create the private DM message: {exc}") from exc
+                delivery = "dm"
+            else:
+                sent, delivery = await send_persistent_interaction_message(interaction, message)
+            job_id = await create_scheduled_job(
+                user_id=interaction.user.id,
+                channel_id=0 if delivery == "dm" else sent.channel.id,
+                message="",
+                run_at=run_at,
+                mode="delete",
+                target_message_id=sent.id,
+                delivery_context=delivery,
+            )
+
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), force_private=True)
+        return
+
+    await _private_job_ack_finish(interaction, f"Delete job `{job_id}` created.")
+
+
+@bot.tree.command(name="edit_after", description="Create a message in the current chat and edit it later when possible.")
+async def edit_after(
+    interaction: discord.Interaction,
+    when: str,
+    original: app_commands.Range[str, 1, 2000],
+    replacement: app_commands.Range[str, 1, 2000],
+):
+    try:
+        tz = await get_effective_timezone(interaction.guild_id)
+        run_at = parse_when_value(when, tz)
+
+        if await _use_shared_private_job(interaction):
+            expires_at = _same_chat_job_deadline(interaction, run_at)
+            sent = await _create_shared_private_followup(interaction, original)
+            final_content = await _shared_private_visible_content(interaction, replacement)
+            job_id = await create_scheduled_job(
+                user_id=interaction.user.id,
+                channel_id=interaction.channel_id or 0,
+                message=final_content,
+                run_at=run_at,
+                mode="interaction_edit",
+                target_message_id=sent.id,
+                delivery_context="interaction",
+                interaction_token=interaction.token,
+                interaction_application_id=interaction.application_id,
+                interaction_expires_at=expires_at,
+            )
+        else:
+            if _is_private_channel_interaction(interaction):
+                dm = await resolve_user_bot_dm(interaction)
+                try:
+                    sent = await dm.send(original, allowed_mentions=discord.AllowedMentions.none())
+                except (discord.Forbidden, discord.HTTPException) as exc:
+                    raise ValueError(f"Discord could not create the private DM message: {exc}") from exc
+                delivery = "dm"
+            else:
+                sent, delivery = await send_persistent_interaction_message(interaction, original)
+            job_id = await create_scheduled_job(
+                user_id=interaction.user.id,
+                channel_id=0 if delivery == "dm" else sent.channel.id,
+                message=replacement,
+                run_at=run_at,
+                mode="edit",
+                target_message_id=sent.id,
+                delivery_context=delivery,
+            )
+
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), force_private=True)
+        return
+
+    await _private_job_ack_finish(interaction, f"Edit job `{job_id}` created.")
+
+
+@bot.tree.command(name="repeat", description="Repeat a bot message in the appropriate current response context.")
+async def repeat(
+    interaction: discord.Interaction,
+    text: app_commands.Range[str, 1, 2000],
+    count: app_commands.Range[int, 1, 100] = 2,
+):
+    max_repeat = 10 if interaction.guild_id is None else int(
+        await get_server_setting(interaction.guild_id, "max_repeat")
+    )
+    count = min(count, max_repeat)
+
+    if _is_private_channel_interaction(interaction):
+        mode = await get_effective_response_mode(interaction)
+        if mode == RESPONSE_MODE_PRIVATE:
+            try:
+                channel = await resolve_user_bot_dm(interaction)
+            except ValueError as exc:
+                await routed_send(interaction, str(exc), force_private=True)
+                return
+            await routed_send(interaction, f"Sending {count} private message(s) to your CALAMITY DM.", force_private=True)
+            try:
+                for _ in range(count):
+                    await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                await routed_send(interaction, f"Discord stopped the repeat operation: {exc}", force_private=True)
+            return
+
+        await _private_job_ack_start(interaction)
+        visible = await _shared_private_visible_content(interaction, text)
+        try:
+            for _ in range(count):
+                await interaction.followup.send(visible, ephemeral=False, allowed_mentions=discord.AllowedMentions.none())
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            await _private_job_ack_finish(interaction, f"Discord stopped the repeat operation: {exc}")
+            return
+        await _private_job_ack_finish(interaction, f"Sent {count} message(s) in this chat.")
+        return
+
+    try:
+        channel, _ = await resolve_persistent_interaction_channel(interaction)
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), force_private=True)
+        return
+
+    await routed_send(interaction, f"Sending {count} message(s).", force_private=True)
+    try:
+        for _ in range(count):
+            await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+    except discord.Forbidden:
+        await routed_send(interaction, "Discord removed the bot's message access while the command was running.", force_private=True)
+    except discord.HTTPException as exc:
+        await routed_send(interaction, f"Discord stopped the repeat operation: {exc}", force_private=True)
+
+
+@bot.tree.command(name="scheduled", description="List your scheduled jobs.")
+async def scheduled(interaction: discord.Interaction):
+    async with aiosqlite.connect(DATABASE) as db:
+        db.row_factory = aiosqlite.Row
+        rows = await (await db.execute(
+            """
+            SELECT id,run_at,mode,status,message FROM scheduled_messages
+            WHERE user_id=? AND status IN ('pending','failed','cancelled')
+            ORDER BY run_at LIMIT 50
+            """,
+            (interaction.user.id,),
+        )).fetchall()
+    if not rows:
+        await routed_send(interaction, "You have no scheduled jobs.", ephemeral=True)
+        return
+    lines = []
+    for row in rows:
+        preview = (row["message"] or "")[:80].replace("\n", " ")
+        lines.append(f"#{row['id']} | {row['status']} | {row['mode']} | <t:{int(row['run_at'])}:R> | {preview}")
+    await send_text_result(interaction, "\n".join(lines), filename="scheduled.txt")
+
+
+@bot.tree.command(name="cancel_schedule", description="Cancel one of your pending scheduled jobs.")
+async def cancel_schedule(interaction: discord.Interaction, job_id: int):
+    removed = await cancel_scheduled_job(job_id, interaction.user.id)
+    await routed_send(interaction, 
+        f"Scheduled job `{job_id}` cancelled." if removed else "That job does not exist, is not yours, or has already started.",
+        ephemeral=True,
+    )
+
+
+# ============================================================
+# TODO / NOTES
+# ============================================================
+
+todo_group = app_commands.Group(name="todo", description="Personal todo list.")
+note_group = app_commands.Group(name="note", description="Personal notes.")
+
+
+@todo_group.command(name="add", description="Add a todo item.")
+async def todo_add(interaction: discord.Interaction, text: app_commands.Range[str, 1, 1000]):
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute(
+            "INSERT INTO todos(user_id,text,completed,created_at) VALUES (?,?,0,?)",
+            (interaction.user.id, text, time.time()),
+        )
+        await db.commit()
+        item_id = cursor.lastrowid
+    await routed_send(interaction, f"Todo `{item_id}` added.", ephemeral=True)
+
+
+@todo_group.command(name="list", description="List your todos.")
+async def todo_list(interaction: discord.Interaction):
+    async with aiosqlite.connect(DATABASE) as db:
+        rows = await (await db.execute(
+            "SELECT id,text,completed FROM todos WHERE user_id=? ORDER BY completed,id LIMIT 100",
+            (interaction.user.id,),
+        )).fetchall()
+    if not rows:
+        await routed_send(interaction, "No todos.", ephemeral=True)
+        return
+    text = "\n".join(f"{'[x]' if done else '[ ]'} #{item_id} {item}" for item_id, item, done in rows)
+    await send_text_result(interaction, text, filename="todos.txt")
+
+
+@todo_group.command(name="done", description="Mark a todo complete or incomplete.")
+async def todo_done(interaction: discord.Interaction, item_id: int, completed: bool = True):
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute(
+            "UPDATE todos SET completed=? WHERE id=? AND user_id=?",
+            (int(completed), item_id, interaction.user.id),
+        )
+        await db.commit()
+    await routed_send(interaction, "Updated." if cursor.rowcount else "Todo not found.", ephemeral=True)
+
+
+@todo_group.command(name="remove", description="Remove a todo.")
+async def todo_remove(interaction: discord.Interaction, item_id: int):
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute("DELETE FROM todos WHERE id=? AND user_id=?", (item_id, interaction.user.id))
+        await db.commit()
+    await routed_send(interaction, "Removed." if cursor.rowcount else "Todo not found.", ephemeral=True)
+
+
+@todo_group.command(name="clear", description="Clear completed todos or all todos.")
+async def todo_clear(interaction: discord.Interaction, all_items: bool = False):
+    query = "DELETE FROM todos WHERE user_id=?" if all_items else "DELETE FROM todos WHERE user_id=? AND completed=1"
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute(query, (interaction.user.id,))
+        await db.commit()
+    await routed_send(interaction, f"Removed {cursor.rowcount} todo(s).", ephemeral=True)
+
+
+@note_group.command(name="set", description="Create or replace a named note.")
+async def note_set(interaction: discord.Interaction, name: app_commands.Range[str, 1, 100], content: app_commands.Range[str, 1, 4000]):
+    async with aiosqlite.connect(DATABASE) as db:
+        await db.execute(
+            """
+            INSERT INTO notes(user_id,name,content,created_at) VALUES (?,?,?,?)
+            ON CONFLICT(user_id,name) DO UPDATE SET content=excluded.content,created_at=excluded.created_at
+            """,
+            (interaction.user.id, name, content, time.time()),
+        )
+        await db.commit()
+    await routed_send(interaction, f"Note `{name}` saved.", ephemeral=True)
+
+
+@note_group.command(name="get", description="Read a named note.")
+async def note_get(interaction: discord.Interaction, name: str):
+    async with aiosqlite.connect(DATABASE) as db:
+        row = await (await db.execute("SELECT content FROM notes WHERE user_id=? AND name=?", (interaction.user.id, name))).fetchone()
+    if row is None:
+        await routed_send(interaction, "Note not found.", ephemeral=True)
+        return
+    await send_text_result(interaction, row[0], filename=f"{safe_filename(name)}.txt")
+
+
+@note_group.command(name="list", description="List your note names.")
+async def note_list(interaction: discord.Interaction):
+    async with aiosqlite.connect(DATABASE) as db:
+        rows = await (await db.execute("SELECT name FROM notes WHERE user_id=? ORDER BY name LIMIT 200", (interaction.user.id,))).fetchall()
+    await send_text_result(interaction, "\n".join(row[0] for row in rows) if rows else "No notes.", filename="notes.txt")
+
+
+@note_group.command(name="delete", description="Delete a note.")
+async def note_delete(interaction: discord.Interaction, name: str):
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute("DELETE FROM notes WHERE user_id=? AND name=?", (interaction.user.id, name))
+        await db.commit()
+    await routed_send(interaction, "Deleted." if cursor.rowcount else "Note not found.", ephemeral=True)
+
+
+bot.tree.add_command(todo_group)
+bot.tree.add_command(note_group)
+
+
+# ============================================================
+# TEXT / CHECKSUM GROUPS
+# ============================================================
+
+text_tools = app_commands.Group(name="text", description="Text conversion and analysis.")
+checksum_tools = app_commands.Group(name="checksum", description="Create and verify checksums.")
+
+CHECKSUM_ALGORITHMS = {
+    "md5": lambda d: hashlib.md5(d, usedforsecurity=False),
+    "sha1": lambda d: hashlib.sha1(d, usedforsecurity=False),
+    "sha256": hashlib.sha256,
+    "sha512": hashlib.sha512,
+    "sha3_256": hashlib.sha3_256,
+    "blake2b": hashlib.blake2b,
+}
+CHECKSUM_CHOICES = [
+    app_commands.Choice(name="SHA-256", value="sha256"),
+    app_commands.Choice(name="SHA-512", value="sha512"),
+    app_commands.Choice(name="SHA3-256", value="sha3_256"),
+    app_commands.Choice(name="BLAKE2b", value="blake2b"),
+    app_commands.Choice(name="SHA-1", value="sha1"),
+    app_commands.Choice(name="MD5", value="md5"),
+]
+
+
+@text_tools.command(name="info", description="Show detailed information about text.")
+async def text_info(interaction: discord.Interaction, text: str):
+    raw = text.encode("utf-8")
+    report = (
+        f"Characters: {len(text)}\nUTF-8 bytes: {len(raw)}\nWords: {len(re.findall(r'\\S+', text))}\n"
+        f"Lines: {len(text.splitlines()) or 1}\nUnique characters: {len(set(text))}\n"
+        f"ASCII characters: {sum(ord(c)<128 for c in text)}\nEntropy: {shannon_entropy(raw):.4f} bits/byte\n\n"
+        f"SHA-256:\n{hashlib.sha256(raw).hexdigest()}"
+    )
+    await send_text_result(interaction, report, filename="text_info.txt")
+
+
+@text_tools.command(name="hex_encode", description="Encode UTF-8 text as hexadecimal.")
+async def text_hex_encode(interaction: discord.Interaction, text: str):
+    await send_text_result(interaction, text.encode().hex())
+
+
+@text_tools.command(name="hex_decode", description="Decode hexadecimal into UTF-8 text.")
+async def text_hex_decode(interaction: discord.Interaction, hexadecimal: str):
+    try:
+        result = bytes.fromhex(re.sub(r"\s+", "", hexadecimal)).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        await routed_send(interaction, "Invalid UTF-8 hexadecimal input.", ephemeral=True)
+        return
+    await send_text_result(interaction, result)
+
+
+@text_tools.command(name="binary_encode", description="Turn UTF-8 text into binary bytes.")
+async def text_binary_encode(interaction: discord.Interaction, text: str):
+    await send_text_result(interaction, " ".join(f"{b:08b}" for b in text.encode()))
+
+
+@text_tools.command(name="binary_decode", description="Decode binary bytes into UTF-8 text.")
+async def text_binary_decode(interaction: discord.Interaction, binary: str):
+    bits = re.sub(r"\s+", "", binary)
+    if not bits or set(bits) - {"0", "1"} or len(bits) % 8:
+        await routed_send(interaction, "Binary input must contain complete 8-bit bytes.", ephemeral=True)
+        return
+    try:
+        result = bytes(int(bits[i:i+8], 2) for i in range(0, len(bits), 8)).decode("utf-8")
+    except UnicodeDecodeError:
+        await routed_send(interaction, "The binary data is not valid UTF-8.", ephemeral=True)
+        return
+    await send_text_result(interaction, result)
+
+
+@text_tools.command(name="base32_encode", description="Encode text using Base32.")
+async def text_base32_encode(interaction: discord.Interaction, text: str):
+    await send_text_result(interaction, base64.b32encode(text.encode()).decode())
+
+
+def decode_base32_text(text: str) -> bytes:
+    clean = re.sub(r"\s+", "", text).upper()
+    if not clean:
+        raise ValueError("Base32 input is empty.")
+    clean += "=" * ((8 - len(clean) % 8) % 8)
+    try:
+        return base64.b32decode(clean, casefold=True)
+    except binascii.Error as exc:
+        raise ValueError("Invalid Base32 input.") from exc
+
+
+@text_tools.command(name="base32_decode", description="Decode Base32 into UTF-8 text.")
+async def text_base32_decode(interaction: discord.Interaction, text: str):
+    try:
+        result = decode_base32_text(text).decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as exc:
+        await routed_send(interaction, str(exc), ephemeral=True)
+        return
+    await send_text_result(interaction, result)
+
+
+@text_tools.command(name="base64_encode", description="Encode text using Base64.")
+async def text_base64_encode(interaction: discord.Interaction, text: str):
+    await send_text_result(interaction, base64.b64encode(text.encode()).decode())
+
+
+@text_tools.command(name="base64_decode", description="Decode Base64 into UTF-8 text.")
+async def text_base64_decode(interaction: discord.Interaction, text: str):
+    try:
+        result = strict_base64_decode(text.encode()).decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as exc:
+        await routed_send(interaction, str(exc), ephemeral=True)
+        return
+    await send_text_result(interaction, result)
+
+
+@checksum_tools.command(name="text", description="Calculate a checksum for text.")
+@app_commands.choices(algorithm=CHECKSUM_CHOICES)
+async def checksum_text(interaction: discord.Interaction, text: str, algorithm: app_commands.Choice[str]):
+    digest = CHECKSUM_ALGORITHMS[algorithm.value](text.encode()).hexdigest()
+    await send_text_result(interaction, digest, filename="checksum.txt")
+
+
+@checksum_tools.command(name="file", description="Calculate a checksum for a file.")
+@app_commands.choices(algorithm=CHECKSUM_CHOICES)
+async def checksum_file(interaction: discord.Interaction, attachment: discord.Attachment, algorithm: app_commands.Choice[str]):
+    try:
+        data = await read_attachment_checked(attachment)
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), ephemeral=True)
+        return
+    digest = await run_blocking(lambda: CHECKSUM_ALGORITHMS[algorithm.value](data).hexdigest())
+    await routed_send(interaction, f"`{attachment.filename}`\n**{algorithm.name}**\n```text\n{digest}\n```", ephemeral=True)
+
+
+@checksum_tools.command(name="verify", description="Check whether a file matches a checksum.")
+@app_commands.choices(algorithm=CHECKSUM_CHOICES)
+async def checksum_verify(
+    interaction: discord.Interaction,
+    attachment: discord.Attachment,
+    expected: str,
+    algorithm: app_commands.Choice[str],
+):
+    try:
+        data = await read_attachment_checked(attachment)
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), ephemeral=True)
+        return
+    actual = await run_blocking(lambda: CHECKSUM_ALGORITHMS[algorithm.value](data).hexdigest())
+    expected = expected.strip().lower().replace(" ", "")
+    matched = secrets.compare_digest(actual.lower(), expected)
+    await routed_send(interaction, 
+        ("**MATCH**" if matched else "**DOES NOT MATCH**") + f"\n\nExpected:\n`{expected}`\n\nActual:\n`{actual}`",
+        ephemeral=True,
+    )
+
+
+bot.tree.add_command(text_tools)
+bot.tree.add_command(checksum_tools)
+
+
+# ============================================================
+# QR SYSTEM
+# ============================================================
+
+qr_group = app_commands.Group(name="qr", description="Create and decode QR codes.")
+
+
+def require_qr_encode():
+    if not QR_ENCODE_AVAILABLE:
+        raise ValueError("QR generation requires qrcode[pil].")
+
+
+def require_qr_decode():
+    if not QR_DECODE_AVAILABLE:
+        raise ValueError("QR decoding requires opencv-python and numpy.")
+
+
+def create_qr_png(payload: str) -> io.BytesIO:
+    require_qr_encode()
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_L,
+        box_size=8,
+        border=4,
+    )
+    qr.add_data(payload)
+    qr.make(fit=True)
+    image = qr.make_image(fill_color="black", back_color="white")
+    output = io.BytesIO()
+    image.save(output, format="PNG")
+    output.seek(0)
+    return output
+
+
+def make_file_payload(filename: str, raw: bytes) -> str:
+    filename_token = b64e(safe_filename(filename).encode())
+    digest = hashlib.sha256(raw).hexdigest()
+    compressed = zlib.compress(raw, 9)
+    return f"{QR_FILE_PREFIX}|{filename_token}|{digest}|{b64e(compressed)}"
+
+
+def decode_file_payload(payload: str) -> tuple[str, bytes]:
+    try:
+        prefix, filename_token, expected_hash, data_token = payload.split("|", 3)
+    except ValueError as exc:
+        raise ValueError("Invalid file QR payload.") from exc
+    if prefix != QR_FILE_PREFIX:
+        raise ValueError("Not a bot file QR.")
+    filename = safe_filename(b64d(filename_token).decode("utf-8"))
+    raw = safe_zlib_decompress(b64d(data_token))
+    if not secrets.compare_digest(hashlib.sha256(raw).hexdigest(), expected_hash):
+        raise ValueError("File checksum does not match.")
+    return filename, raw
+
+
+def create_file_qr_archive(filename: str, raw: bytes, max_parts: int) -> tuple[io.BytesIO, int]:
+    require_qr_encode()
+    filename = safe_filename(filename)
+    filename_token = b64e(filename.encode())
+    digest = hashlib.sha256(raw).hexdigest()
+    encoded = b64e(zlib.compress(raw, 9))
+    parts = [encoded[i:i+QR_PART_SIZE] for i in range(0, len(encoded), QR_PART_SIZE)]
+    if not parts:
+        parts = [""]
+    if len(parts) > max_parts:
+        raise ValueError(f"File requires {len(parts)} QR codes; limit is {max_parts}.")
+    file_id = secrets.token_hex(8)
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for index, chunk in enumerate(parts, 1):
+            payload = f"{QR_PART_PREFIX}|{file_id}|{index}|{len(parts)}|{filename_token}|{digest}|{chunk}"
+            png = create_qr_png(payload)
+            zf.writestr(f"qr_{index:03d}_of_{len(parts):03d}.png", png.getvalue())
+        zf.writestr(
+            "README.txt",
+            f"Multipart QR file\nOriginal filename: {filename}\nQR parts: {len(parts)}\nSHA-256: {digest}\n",
+        )
+    archive.seek(0)
+    return archive, len(parts)
+
+
+def validate_qr_image(raw: bytes) -> None:
+    if not PIL_AVAILABLE:
+        raise ValueError("Pillow is required for safe QR image validation.")
+    try:
+        with Image.open(io.BytesIO(raw)) as image:
+            width, height = image.size
+            if width <= 0 or height <= 0 or width * height > MAX_QR_IMAGE_PIXELS:
+                raise ValueError("QR image dimensions are invalid or too large.")
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("Attachment is not a readable image.") from exc
+
+
+def decode_qr_image_bytes(raw: bytes) -> list[str]:
+    require_qr_decode()
+    validate_qr_image(raw)
+    array = np.frombuffer(raw, dtype=np.uint8)
+    image = cv2.imdecode(array, cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError("Could not decode image.")
+    detector = cv2.QRCodeDetector()
+    try:
+        result = detector.detectAndDecodeMulti(image)
+        if result and result[0]:
+            decoded = [v for v in result[1] if v]
+            if decoded:
+                return list(dict.fromkeys(decoded))
+    except (cv2.error, ValueError, TypeError):
+        pass
+    try:
+        text, _, _ = detector.detectAndDecode(image)
+        if text:
+            return [text]
+    except cv2.error:
+        pass
+    try:
+        text, _, _ = detector.detectAndDecodeCurved(image)
+        if text:
+            return [text]
+    except cv2.error:
+        pass
+    raise ValueError("No readable QR code was found.")
+
+
+def validate_zip_info(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+    infos = archive.infolist()
+    if len(infos) > MAX_ZIP_ENTRIES:
+        raise ValueError("Archive contains too many files.")
+    total = 0
+    for info in infos:
+        if info.is_dir():
+            continue
+        if info.file_size > MAX_ZIP_MEMBER:
+            raise ValueError(f"Archive member too large: {info.filename}")
+        total += info.file_size
+        if total > MAX_ZIP_TOTAL:
+            raise ValueError("Archive expands beyond the allowed total size.")
+        if info.compress_size > 0 and info.file_size / info.compress_size > MAX_ZIP_RATIO:
+            raise ValueError(f"Suspicious compression ratio: {info.filename}")
+    return infos
+
+
+def validate_zip_bytes(data: bytes) -> None:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data), "r") as archive:
+            validate_zip_info(archive)
+    except zipfile.BadZipFile as exc:
+        raise ValueError("Invalid ZIP-based file.") from exc
+
+
+def decode_qr_archive(archive_data: bytes, max_parts: int) -> tuple[str, bytes]:
+    require_qr_decode()
+    with zipfile.ZipFile(io.BytesIO(archive_data), "r") as archive:
+        infos = validate_zip_info(archive)
+        png_infos = [i for i in infos if not i.is_dir() and i.filename.lower().endswith(".png")]
+        if not png_infos:
+            raise ValueError("ZIP contains no QR PNG files.")
+        if len(png_infos) > max_parts:
+            raise ValueError("Too many QR images in archive.")
+        parts: dict[int, str] = {}
+        expected_id = expected_total = expected_filename = expected_hash = None
+        for info in png_infos:
+            values = decode_qr_image_bytes(archive.read(info))
+            if len(values) != 1:
+                raise ValueError(f"{info.filename} must contain exactly one QR code.")
+            try:
+                prefix, file_id, index_s, total_s, filename_token, digest, chunk = values[0].split("|", 6)
+                index, total = int(index_s), int(total_s)
+            except Exception as exc:
+                raise ValueError(f"{info.filename} is not a multipart file QR.") from exc
+            if prefix != QR_PART_PREFIX or not 1 <= total <= max_parts or not 1 <= index <= total:
+                raise ValueError(f"Invalid multipart metadata in {info.filename}.")
+            if index in parts:
+                raise ValueError(f"Duplicate QR part: {index}")
+            filename = safe_filename(b64d(filename_token).decode())
+            if expected_id is None:
+                expected_id, expected_total, expected_filename, expected_hash = file_id, total, filename, digest
+            elif (file_id, total, filename, digest) != (expected_id, expected_total, expected_filename, expected_hash):
+                raise ValueError("ZIP contains QR codes from different files.")
+            parts[index] = chunk
+        missing = [i for i in range(1, int(expected_total) + 1) if i not in parts]
+        if missing:
+            raise ValueError("Missing QR parts: " + ", ".join(map(str, missing)))
+        raw = safe_zlib_decompress(b64d("".join(parts[i] for i in range(1, int(expected_total) + 1))))
+        if not secrets.compare_digest(hashlib.sha256(raw).hexdigest(), str(expected_hash)):
+            raise ValueError("Reconstructed file failed SHA-256 verification.")
+        return str(expected_filename), raw
+
+
+def qr_escape_wifi(value: str) -> str:
+    return value.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace(":", "\\:")
+
+
+@qr_group.command(name="text", description="Turn text into a QR code.")
+async def qr_text_command(interaction: discord.Interaction, text: str):
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    try:
+        png = await run_blocking(create_qr_png, text)
+    except Exception as exc:
+        await routed_send(interaction, f"QR creation failed: {exc}", ephemeral=True)
+        return
+    await send_generated_file(interaction, png, "text_qr.png")
+
+
+@qr_group.command(name="url", description="Turn a URL into a QR code.")
+async def qr_url(interaction: discord.Interaction, url: str):
+    if not url.startswith(("http://", "https://")):
+        await routed_send(interaction, "URL must begin with http:// or https://", ephemeral=True)
+        return
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    try:
+        png = await run_blocking(create_qr_png, url)
+    except Exception as exc:
+        await routed_send(interaction, f"QR creation failed: {exc}", ephemeral=True)
+        return
+    await send_generated_file(interaction, png, "url_qr.png")
+
+
+@qr_group.command(name="wifi", description="Generate a Wi-Fi QR code.")
+@app_commands.choices(security=[
+    app_commands.Choice(name="WPA/WPA2/WPA3", value="WPA"),
+    app_commands.Choice(name="WEP", value="WEP"),
+    app_commands.Choice(name="Open", value="nopass"),
+])
+async def qr_wifi(
+    interaction: discord.Interaction,
+    ssid: str,
+    security: app_commands.Choice[str],
+    password: str = "",
+    hidden: bool = False,
+):
+    if security.value != "nopass" and not password:
+        await routed_send(interaction, "A password is required for protected networks.", ephemeral=True)
+        return
+    if security.value == "nopass":
+        password = ""
+    payload = f"WIFI:T:{security.value};S:{qr_escape_wifi(ssid)};P:{qr_escape_wifi(password)};H:{str(hidden).lower()};;"
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    try:
+        png = await run_blocking(create_qr_png, payload)
+    except Exception as exc:
+        await routed_send(interaction, f"QR creation failed: {exc}", ephemeral=True)
+        return
+    await send_generated_file(interaction, png, "wifi_qr.png")
+
+
+@qr_group.command(name="contact", description="Create a QR code containing a vCard contact.")
+async def qr_contact(interaction: discord.Interaction, name: str, phone: str = "", email: str = ""):
+    clean_name = name.replace("\n", " ").replace("\r", " ")
+    clean_phone = phone.replace("\n", " ").replace("\r", " ")
+    clean_email = email.replace("\n", " ").replace("\r", " ")
+    vcard = "BEGIN:VCARD\nVERSION:3.0\n" + f"FN:{clean_name}\n"
+    if clean_phone:
+        vcard += f"TEL:{clean_phone}\n"
+    if clean_email:
+        vcard += f"EMAIL:{clean_email}\n"
+    vcard += "END:VCARD"
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    try:
+        png = await run_blocking(create_qr_png, vcard)
+    except Exception as exc:
+        await routed_send(interaction, f"QR creation failed: {exc}", ephemeral=True)
+        return
+    await send_generated_file(interaction, png, "contact_qr.png")
+
+
+@qr_group.command(name="file", description="Encode a file into one or more QR codes.")
+async def qr_file_command(interaction: discord.Interaction, attachment: discord.Attachment):
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    try:
+        raw = await read_attachment_checked(attachment)
+        payload = await run_blocking(make_file_payload, attachment.filename, raw)
+        try:
+            png = await run_blocking(create_qr_png, payload)
+        except DataOverflowError:
+            png = None
+        if png is not None:
+            await send_generated_file(interaction, png, safe_filename(attachment.filename) + ".qr.png", content=f"`{attachment.filename}` fits in one QR.")
+            return
+        max_parts = max(1, min(int(await get_global_setting("max_qr_parts")), 500))
+        archive, count = await run_blocking(create_file_qr_archive, attachment.filename, raw, max_parts)
+        await send_generated_file(
+            interaction,
+            archive,
+            safe_filename(attachment.filename) + ".qr.zip",
+            content=f"`{attachment.filename}` was split into **{count} QR codes**. Use `/qr decode_zip` to restore it.",
+        )
+    except Exception as exc:
+        await routed_send(interaction, f"Could not encode file: {exc}", ephemeral=True)
+
+
+@qr_group.command(name="decode", description="Decode text or a file stored in a QR image.")
+async def qr_decode_command(interaction: discord.Interaction, image: discord.Attachment):
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    try:
+        raw = await read_attachment_checked(image, maximum=25 * 1024 * 1024)
+        values = await run_blocking(decode_qr_image_bytes, raw)
+    except Exception as exc:
+        await routed_send(interaction, f"QR decode failed: {exc}", ephemeral=True)
+        return
+    if len(values) == 1:
+        payload = values[0]
+        if payload.startswith(QR_FILE_PREFIX + "|"):
+            try:
+                filename, file_data = await run_blocking(decode_file_payload, payload)
+            except Exception as exc:
+                await routed_send(interaction, f"File QR is damaged: {exc}", ephemeral=True)
+                return
+            await send_generated_file(interaction, file_data, filename, content=f"Recovered file: `{filename}`")
+            return
+        if payload.startswith(QR_PART_PREFIX + "|"):
+            try:
+                _, _, index, total, filename_token, _, _ = payload.split("|", 6)
+                filename = b64d(filename_token).decode()
+                await routed_send(interaction, 
+                    f"This is part **{index}/{total}** of `{filename}`. Use `/qr decode_zip` with the full multipart ZIP.",
+                    ephemeral=True,
+                )
+            except Exception:
+                await routed_send(interaction, "This is a multipart file QR.", ephemeral=True)
+            return
+        await send_text_result(interaction, payload, filename="decoded_qr.txt")
+        return
+    text = "\n\n".join(f"QR #{i}\n{value}" for i, value in enumerate(values, 1))
+    await send_generated_file(interaction, text.encode(), "decoded_qrs.txt", content=f"Found **{len(values)} QR codes**.")
+
+
+@qr_group.command(name="decode_zip", description="Restore a file from a multipart QR ZIP.")
+async def qr_decode_zip_command(interaction: discord.Interaction, archive: discord.Attachment):
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    try:
+        raw = await read_attachment_checked(archive, maximum=QR_MAX_ZIP_BYTES)
+        max_parts = max(1, min(int(await get_global_setting("max_qr_parts")), 500))
+        filename, file_data = await run_blocking(decode_qr_archive, raw, max_parts)
+    except Exception as exc:
+        await routed_send(interaction, f"Could not reconstruct file: {exc}", ephemeral=True)
+        return
+    await send_generated_file(interaction, file_data, filename, content=f"Successfully reconstructed `{filename}` ({len(file_data):,} bytes).")
+
+
+@qr_group.command(name="encrypt_text", description="Encrypt text with AES-GCM and put it in a QR code.")
+async def qr_encrypt_text(interaction: discord.Interaction, text: str, password: str):
+    if not CRYPTOGRAPHY_AVAILABLE:
+        await routed_send(interaction, "Install the cryptography package first.", ephemeral=True)
+        return
+    if len(password) < 8:
+        await routed_send(interaction, "Password must contain at least 8 characters.", ephemeral=True)
+        return
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    try:
+        def work():
+            salt = os.urandom(16)
+            key = Scrypt(salt=salt, length=32, n=2**14, r=8, p=1).derive(password.encode())
+            nonce = os.urandom(12)
+            encrypted = AESGCM(key).encrypt(nonce, text.encode(), None)
+            return create_qr_png(f"{QR_ENCRYPT_PREFIX}|{b64e(salt)}|{b64e(nonce)}|{b64e(encrypted)}")
+        png = await run_blocking(work)
+    except Exception as exc:
+        await routed_send(interaction, f"Encryption/QR creation failed: {exc}", ephemeral=True)
+        return
+    await send_generated_file(interaction, png, "encrypted_qr.png")
+
+
+@qr_group.command(name="decrypt", description="Decrypt an encrypted QR generated by this bot.")
+async def qr_decrypt(interaction: discord.Interaction, image: discord.Attachment, password: str):
+    if not CRYPTOGRAPHY_AVAILABLE:
+        await routed_send(interaction, "Install the cryptography package first.", ephemeral=True)
+        return
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    try:
+        raw = await read_attachment_checked(image, maximum=25 * 1024 * 1024)
+        values = await run_blocking(decode_qr_image_bytes, raw)
+        if len(values) != 1:
+            raise ValueError("Expected exactly one QR code.")
+        prefix, salt_s, nonce_s, cipher_s = values[0].split("|", 3)
+        if prefix != QR_ENCRYPT_PREFIX:
+            raise ValueError("This is not an encrypted bot QR.")
+        salt = require_key_size(b64d(salt_s), 16, "Scrypt salt")
+        nonce = require_key_size(b64d(nonce_s), 12, "AES-GCM nonce")
+        encrypted = require_min_size(b64d(cipher_s), 16, "AES-GCM ciphertext")
+        def work():
+            key = Scrypt(salt=salt, length=32, n=2**14, r=8, p=1).derive(password.encode())
+            return AESGCM(key).decrypt(nonce, encrypted, None).decode("utf-8")
+        plaintext = await run_blocking(work)
+    except InvalidTag:
+        await routed_send(interaction, "Wrong password or damaged QR.", ephemeral=True)
+        return
+    except Exception as exc:
+        await routed_send(interaction, f"Could not decode encrypted QR: {exc}", ephemeral=True)
+        return
+    await send_text_result(interaction, plaintext, filename="decrypted.txt")
+
+
+bot.tree.add_command(qr_group)
+
+
+# ============================================================
+# FILE UTILITIES / STATIC INSPECTOR
+# ============================================================
+
+import importlib.util
+
+file_tools = app_commands.Group(name="file", description="File utilities and static inspection.")
+
+
+def universal_file_info(filename: str, data: bytes, content_type: Optional[str] = None) -> dict[str, Any]:
+    guessed_mime, guessed_encoding = mimetypes.guess_type(filename)
+    return {
+        "filename": filename,
+        "extension": Path(filename).suffix.lower(),
+        "size_bytes": len(data),
+        "discord_content_type": content_type,
+        "guessed_mime": guessed_mime,
+        "guessed_encoding": guessed_encoding,
+        "entropy": shannon_entropy(data),
+        "hashes": {
+            "md5": hashlib.md5(data, usedforsecurity=False).hexdigest(),
+            "sha1": hashlib.sha1(data, usedforsecurity=False).hexdigest(),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "sha512": hashlib.sha512(data).hexdigest(),
+            "blake2b": hashlib.blake2b(data).hexdigest(),
+        },
+        "first_128_bytes_hex": data[:128].hex(),
+        "last_128_bytes_hex": data[-128:].hex() if data else "",
+    }
+
+
+def decode_text_file(data: bytes) -> tuple[Optional[str], Optional[str]]:
+    for encoding in ("utf-8-sig", "utf-16", "utf-32"):
+        try:
+            text = data.decode(encoding)
+        except UnicodeError:
+            continue
+        if not text:
+            return text, encoding
+        printable = sum(c.isprintable() or c in "\r\n\t" for c in text)
+        if printable / max(1, len(text)) >= 0.90:
+            return text, encoding
+    return None, None
+
+
+def extract_binary_strings(data: bytes) -> list[dict[str, Any]]:
+    strings: list[dict[str, Any]] = []
+    for match in re.finditer(rb"[\x20-\x7e]{4,}", data):
+        strings.append({"offset": match.start(), "text": match.group().decode("ascii", errors="replace")})
+        if len(strings) >= MAX_BINARY_STRINGS:
+            break
+    return strings
+
+
+def inspect_pdf(data: bytes, password: str = "") -> tuple[dict[str, Any], str]:
+    if not PYPDF_AVAILABLE:
+        return {"error": "pypdf is not installed"}, ""
+    reader = PdfReader(io.BytesIO(data))
+    report: dict[str, Any] = {"encrypted": reader.is_encrypted}
+    if reader.is_encrypted:
+        if not password:
+            report["text_extraction"] = "PDF is encrypted; supply a password."
+            return report, ""
+        try:
+            if not reader.decrypt(password):
+                report["decryption_error"] = "Incorrect password."
+                return report, ""
+        except Exception as exc:
+            report["decryption_error"] = str(exc)
+            return report, ""
+    try:
+        report["page_count"] = len(reader.pages)
+    except Exception:
+        report["page_count"] = None
+    try:
+        metadata = reader.metadata
+        report["metadata"] = {str(k): json_safe(v) for k, v in metadata.items()} if metadata else {}
+    except Exception as exc:
+        report["metadata_error"] = str(exc)
+    pages = []
+    output = []
+    for number, page in enumerate(reader.pages, 1):
+        text = ""
+        skipped = False
+        try:
+            contents = page.get_contents()
+            if contents is not None:
+                stream = contents.get_data()
+                if len(stream) > 50 * 1024 * 1024:
+                    skipped = True
+                    text = "[Page skipped: content stream exceeds safety limit]"
+            if not skipped:
+                try:
+                    text = page.extract_text(extraction_mode="layout") or ""
+                except Exception:
+                    text = page.extract_text() or ""
+        except Exception as exc:
+            text = f"[Extraction error: {exc}]"
+        pages.append({
+            "page": number,
+            "width": float(page.mediabox.width),
+            "height": float(page.mediabox.height),
+            "text_characters": len(text),
+            "skipped_for_size": skipped,
+        })
+        output.append(f"\n===== PAGE {number} =====\n{text}")
+    report["pages"] = pages
+    return report, "".join(output)
+
+
+def inspect_docx(data: bytes) -> tuple[dict[str, Any], str]:
+    if not DOCX_AVAILABLE:
+        return {"error": "python-docx is not installed"}, ""
+    validate_zip_bytes(data)
+    document = Document(io.BytesIO(data))
+    props = document.core_properties
+    prop_names = [
+        "title", "subject", "author", "keywords", "comments", "category", "content_status",
+        "identifier", "language", "last_modified_by", "version", "revision", "created", "modified", "last_printed",
+    ]
+    core = {name: json_safe(getattr(props, name, None)) for name in prop_names}
+    paragraphs = [p.text for p in document.paragraphs]
+    tables = []
+    text_parts = ["\n".join(paragraphs)]
+    for table_no, table in enumerate(document.tables, 1):
+        rows = [[cell.text for cell in row.cells] for row in table.rows]
+        tables.append({"table": table_no, "rows": rows})
+        text_parts.append(f"\n===== TABLE {table_no} =====\n" + "\n".join(" | ".join(r) for r in rows))
+    headers = []
+    footers = []
+    for section_no, section in enumerate(document.sections, 1):
+        headers.append({"section": section_no, "text": "\n".join(p.text for p in section.header.paragraphs)})
+        footers.append({"section": section_no, "text": "\n".join(p.text for p in section.footer.paragraphs)})
+    return {
+        "core_properties": core,
+        "paragraph_count": len(paragraphs),
+        "table_count": len(tables),
+        "section_count": len(document.sections),
+        "inline_shape_count": len(document.inline_shapes),
+        "paragraphs": paragraphs,
+        "tables": tables,
+        "headers": headers,
+        "footers": footers,
+    }, "\n".join(text_parts)
+
+
+def inspect_xlsx(data: bytes) -> tuple[dict[str, Any], str]:
+    if not OPENPYXL_AVAILABLE:
+        return {"error": "openpyxl is not installed"}, ""
+    validate_zip_bytes(data)
+    read_only = len(data) > 5 * 1024 * 1024
+    workbook = load_workbook(io.BytesIO(data), data_only=False, read_only=read_only, keep_links=False)
+    try:
+        props = workbook.properties
+        report: dict[str, Any] = {
+            "read_only": read_only,
+            "properties": {
+                "title": json_safe(props.title), "subject": json_safe(props.subject), "creator": json_safe(props.creator),
+                "keywords": json_safe(props.keywords), "description": json_safe(props.description),
+                "last_modified_by": json_safe(props.lastModifiedBy), "created": json_safe(props.created),
+                "modified": json_safe(props.modified), "category": json_safe(props.category),
+            },
+            "sheet_names": workbook.sheetnames,
+            "sheets": [],
+        }
+        extracted: list[str] = []
+        total_cells = 0
+        for sheet in workbook.worksheets:
+            merged_ranges: list[str] = []
+            merged = getattr(sheet, "merged_cells", None)
+            if merged is not None:
+                try:
+                    merged_ranges = [str(v) for v in merged.ranges]
+                except Exception:
+                    pass
+            sheet_info = {
+                "title": sheet.title,
+                "dimensions": getattr(sheet, "dimensions", None),
+                "max_row": getattr(sheet, "max_row", None),
+                "max_column": getattr(sheet, "max_column", None),
+                "merged_cells": merged_ranges,
+                "cells": [],
+            }
+            extracted.append(f"\n===== SHEET: {sheet.title} =====\n")
+            for row in sheet.iter_rows():
+                display = []
+                for cell in row:
+                    if cell.value is None:
+                        continue
+                    total_cells += 1
+                    if total_cells > 200000:
+                        sheet_info["truncated"] = True
+                        break
+                    info = {
+                        "coordinate": cell.coordinate,
+                        "value": json_safe(cell.value),
+                        "data_type": getattr(cell, "data_type", None),
+                        "number_format": getattr(cell, "number_format", None),
+                        "style_id": getattr(cell, "style_id", None),
+                    }
+                    sheet_info["cells"].append(info)
+                    display.append(f"{cell.coordinate}={cell.value}")
+                if display:
+                    extracted.append(" | ".join(display))
+                if total_cells > 200000:
+                    break
+            report["sheets"].append(sheet_info)
+            if total_cells > 200000:
+                report["cell_limit_reached"] = True
+                break
+        return report, "\n".join(extracted)
+    finally:
+        workbook.close()
+
+
+def inspect_pptx(data: bytes) -> tuple[dict[str, Any], str]:
+    if not PPTX_AVAILABLE:
+        return {"error": "python-pptx is not installed"}, ""
+    validate_zip_bytes(data)
+    presentation = Presentation(io.BytesIO(data))
+    props = presentation.core_properties
+    report = {
+        "slide_count": len(presentation.slides),
+        "properties": {
+            "title": json_safe(props.title), "subject": json_safe(props.subject), "author": json_safe(props.author),
+            "keywords": json_safe(props.keywords), "comments": json_safe(props.comments),
+            "created": json_safe(props.created), "modified": json_safe(props.modified),
+            "last_modified_by": json_safe(props.last_modified_by),
+        },
+        "slides": [],
+    }
+    extracted = []
+    for number, slide in enumerate(presentation.slides, 1):
+        texts = []
+        for shape in slide.shapes:
+            if hasattr(shape, "text"):
+                value = shape.text.strip()
+                if value:
+                    texts.append(value)
+        report["slides"].append({"slide": number, "text": texts})
+        extracted.append(f"\n===== SLIDE {number} =====\n" + "\n".join(texts))
+    return report, "\n".join(extracted)
+
+
+def inspect_image(data: bytes) -> dict[str, Any]:
+    if not PIL_AVAILABLE:
+        return {"error": "Pillow is not installed"}
+    with Image.open(io.BytesIO(data)) as image:
+        report = {
+            "format": image.format,
+            "mode": image.mode,
+            "width": image.width,
+            "height": image.height,
+            "frames": getattr(image, "n_frames", 1),
+            "animated": bool(getattr(image, "is_animated", False)),
+            "info": json_safe(image.info),
+            "exif": {},
+        }
+        try:
+            for tag_id, value in image.getexif().items():
+                report["exif"][ExifTags.TAGS.get(tag_id, str(tag_id))] = json_safe(value)
+        except Exception as exc:
+            report["exif_error"] = str(exc)
+        return report
+
+
+def inspect_zip(data: bytes) -> dict[str, Any]:
+    with zipfile.ZipFile(io.BytesIO(data), "r") as archive:
+        infos = validate_zip_info(archive)
+        return {
+            "entry_count": len(infos),
+            "entries": [
+                {
+                    "filename": i.filename,
+                    "compressed_size": i.compress_size,
+                    "uncompressed_size": i.file_size,
+                    "compression_type": i.compress_type,
+                    "crc32": f"{i.CRC:08X}",
+                    "timestamp": list(i.date_time),
+                    "is_directory": i.is_dir(),
+                }
+                for i in infos
+            ],
+        }
+
+
+def inspect_pe(data: bytes) -> dict[str, Any]:
+    if not PEFILE_AVAILABLE:
+        return {"error": "pefile is not installed"}
+    pe = pefile.PE(data=data, fast_load=False)
+    try:
+        pe.parse_data_directories()
+        report: dict[str, Any] = {
+            "machine": hex(pe.FILE_HEADER.Machine),
+            "number_of_sections": pe.FILE_HEADER.NumberOfSections,
+            "timestamp": pe.FILE_HEADER.TimeDateStamp,
+            "characteristics": hex(pe.FILE_HEADER.Characteristics),
+            "entry_point": hex(pe.OPTIONAL_HEADER.AddressOfEntryPoint),
+            "image_base": hex(pe.OPTIONAL_HEADER.ImageBase),
+            "subsystem": pe.OPTIONAL_HEADER.Subsystem,
+            "dll_characteristics": hex(pe.OPTIONAL_HEADER.DllCharacteristics),
+            "size_of_image": pe.OPTIONAL_HEADER.SizeOfImage,
+            "sections": [], "imports": [], "exports": [],
+        }
+        for section in pe.sections:
+            raw = section.get_data()
+            report["sections"].append({
+                "name": section.Name.rstrip(b"\x00").decode(errors="replace"),
+                "virtual_address": hex(section.VirtualAddress),
+                "virtual_size": section.Misc_VirtualSize,
+                "raw_size": section.SizeOfRawData,
+                "characteristics": hex(section.Characteristics),
+                "entropy": section.get_entropy(),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            })
+        if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
+            for entry in pe.DIRECTORY_ENTRY_IMPORT:
+                report["imports"].append({
+                    "dll": entry.dll.decode(errors="replace"),
+                    "functions": [
+                        {
+                            "name": imp.name.decode(errors="replace") if imp.name else None,
+                            "ordinal": imp.ordinal,
+                            "address": hex(imp.address),
+                        }
+                        for imp in entry.imports
+                    ],
+                })
+        if hasattr(pe, "DIRECTORY_ENTRY_EXPORT"):
+            report["exports"] = [
+                {
+                    "name": s.name.decode(errors="replace") if s.name else None,
+                    "ordinal": s.ordinal,
+                    "address": hex(s.address),
+                }
+                for s in pe.DIRECTORY_ENTRY_EXPORT.symbols
+            ]
+        return report
+    finally:
+        pe.close()
+
+
+def inspect_dex(data: bytes) -> dict[str, Any]:
+    if len(data) < 112 or not data.startswith(b"dex\n"):
+        raise ValueError("Invalid DEX file.")
+    u32 = lambda offset: struct.unpack_from("<I", data, offset)[0]
+    return {
+        "version": data[4:7].decode("ascii", errors="replace"),
+        "magic_hex": data[:8].hex(),
+        "adler32_checksum": f"{u32(8):08X}",
+        "sha1_signature": data[12:32].hex(),
+        "file_size": u32(32), "header_size": u32(36), "endian_tag": f"{u32(40):08X}",
+        "link_size": u32(44), "link_offset": u32(48), "map_offset": u32(52),
+        "string_ids": {"count": u32(56), "offset": u32(60)},
+        "type_ids": {"count": u32(64), "offset": u32(68)},
+        "proto_ids": {"count": u32(72), "offset": u32(76)},
+        "field_ids": {"count": u32(80), "offset": u32(84)},
+        "method_ids": {"count": u32(88), "offset": u32(92)},
+        "class_definitions": {"count": u32(96), "offset": u32(100)},
+        "data": {"size": u32(104), "offset": u32(108)},
+    }
+
+
+def inspect_apk(data: bytes) -> dict[str, Any]:
+    report: dict[str, Any] = {
+        "files": 0, "manifest": None, "dex_files": [], "native_libraries": {},
+        "assets": [], "resources": 0, "signature_files": [], "meta_inf": [],
+    }
+    with zipfile.ZipFile(io.BytesIO(data), "r") as archive:
+        infos = validate_zip_info(archive)
+        report["files"] = len(infos)
+        for info in infos:
+            path = info.filename.replace("\\", "/")
+            if path == "AndroidManifest.xml":
+                report["manifest"] = {"compressed_size": info.compress_size, "size": info.file_size}
+            if re.fullmatch(r"classes\d*\.dex", path):
+                try:
+                    dex_info = inspect_dex(archive.read(info))
+                except Exception as exc:
+                    dex_info = {"error": str(exc)}
+                report["dex_files"].append({"filename": path, "size": info.file_size, "header": dex_info})
+            if path.startswith("lib/"):
+                parts = path.split("/")
+                if len(parts) >= 3:
+                    report["native_libraries"].setdefault(parts[1], []).append(path)
+            if path.startswith("assets/"):
+                report["assets"].append(path)
+            if path.startswith("res/"):
+                report["resources"] += 1
+            if path.startswith("META-INF/"):
+                report["meta_inf"].append(path)
+                if path.upper().endswith((".RSA", ".DSA", ".EC", ".SF")):
+                    report["signature_files"].append(path)
+    return report
+
+
+def inspect_apk_certificates(data: bytes) -> dict[str, Any]:
+    if not ANDROGUARD_AVAILABLE:
+        return {"error": "androguard is not installed"}
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".apk", delete=False) as temp:
+            temp.write(data)
+            temp_path = temp.name
+        apk = APK(temp_path)
+        certificates = []
+        for cert in apk.get_certificates():
+            try:
+                der = cert.dump()
+            except Exception:
+                der = cert.contents
+            certificates.append({
+                "subject": cert.subject.human_friendly,
+                "issuer": cert.issuer.human_friendly,
+                "serial_number": str(cert.serial_number),
+                "sha1": hashlib.sha1(der, usedforsecurity=False).hexdigest(),
+                "sha256": hashlib.sha256(der).hexdigest(),
+            })
+        return {
+            "package": apk.get_package(),
+            "app_name": apk.get_app_name(),
+            "version_name": apk.get_androidversion_name(),
+            "version_code": apk.get_androidversion_code(),
+            "permissions": apk.get_permissions(),
+            "activities": apk.get_activities(),
+            "services": apk.get_services(),
+            "receivers": apk.get_receivers(),
+            "providers": apk.get_providers(),
+            "certificates": certificates,
+        }
+    finally:
+        if temp_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+
+def inspect_jar(data: bytes) -> dict[str, Any]:
+    report: dict[str, Any] = {"entries": 0, "classes": 0, "packages": set(), "manifest": None, "signatures": [], "services": []}
+    with zipfile.ZipFile(io.BytesIO(data), "r") as archive:
+        infos = validate_zip_info(archive)
+        report["entries"] = len(infos)
+        for info in infos:
+            path = info.filename
+            if path.endswith(".class"):
+                report["classes"] += 1
+                if "/" in path:
+                    report["packages"].add(path.rsplit("/", 1)[0])
+            upper = path.upper()
+            if upper == "META-INF/MANIFEST.MF":
+                report["manifest"] = archive.read(info).decode("utf-8", errors="replace")
+            if path.startswith("META-INF/services/"):
+                report["services"].append(path)
+            if upper.endswith((".SF", ".RSA", ".DSA", ".EC")):
+                report["signatures"].append(path)
+    report["packages"] = sorted(report["packages"])
+    return report
+
+
+def decode_modified_utf8(data: bytes) -> str:
+    units: list[int] = []
+    i = 0
+    while i < len(data):
+        b1 = data[i]
+        if b1 <= 0x7F:
+            units.append(b1); i += 1
+        elif b1 & 0xE0 == 0xC0:
+            if i + 1 >= len(data): raise ValueError("Truncated modified UTF-8.")
+            units.append(((b1 & 0x1F) << 6) | (data[i+1] & 0x3F)); i += 2
+        elif b1 & 0xF0 == 0xE0:
+            if i + 2 >= len(data): raise ValueError("Truncated modified UTF-8.")
+            units.append(((b1 & 0x0F) << 12) | ((data[i+1] & 0x3F) << 6) | (data[i+2] & 0x3F)); i += 3
+        else:
+            raise ValueError("Invalid modified UTF-8.")
+    result: list[str] = []
+    i = 0
+    while i < len(units):
+        value = units[i]
+        if 0xD800 <= value <= 0xDBFF and i + 1 < len(units) and 0xDC00 <= units[i+1] <= 0xDFFF:
+            codepoint = 0x10000 + ((value - 0xD800) << 10) + (units[i+1] - 0xDC00)
+            result.append(chr(codepoint)); i += 2
+        else:
+            result.append(chr(value)); i += 1
+    return "".join(result)
+
+
+def inspect_java_class(data: bytes) -> dict[str, Any]:
+    stream = io.BytesIO(data)
+    def read_exact(n: int) -> bytes:
+        raw = stream.read(n)
+        if len(raw) != n:
+            raise ValueError("Unexpected end of Java class file.")
+        return raw
+    def u1(): return read_exact(1)[0]
+    def u2(): return struct.unpack(">H", read_exact(2))[0]
+    def u4(): return struct.unpack(">I", read_exact(4))[0]
+    if u4() != 0xCAFEBABE:
+        raise ValueError("Invalid Java class magic.")
+    minor, major, cp_count = u2(), u2(), u2()
+    pool: list[Any] = [None] * cp_count
+    strings: list[str] = []
+    index = 1
+    while index < cp_count:
+        tag = u1()
+        if tag == 1:
+            raw = read_exact(u2())
+            value = decode_modified_utf8(raw)
+            pool[index] = {"tag": "Utf8", "value": value}; strings.append(value)
+        elif tag in (3, 4):
+            pool[index] = {"tag": "Integer" if tag == 3 else "Float", "raw": u4()}
+        elif tag in (5, 6):
+            pool[index] = {"tag": "Long" if tag == 5 else "Double", "raw": (u4() << 32) | u4()}; index += 1
+        elif tag in (7, 8, 16, 19, 20):
+            pool[index] = {"tag": tag, "index": u2()}
+        elif tag in (9, 10, 11, 12, 17, 18):
+            pool[index] = {"tag": tag, "index1": u2(), "index2": u2()}
+        elif tag == 15:
+            pool[index] = {"tag": "MethodHandle", "reference_kind": u1(), "reference_index": u2()}
+        else:
+            raise ValueError(f"Unknown constant-pool tag {tag}.")
+        index += 1
+    access_flags, this_class, super_class = u2(), u2(), u2()
+    interfaces = [u2() for _ in range(u2())]
+    return {
+        "magic": "CAFEBABE", "major_version": major, "minor_version": minor,
+        "constant_pool_entries": cp_count - 1, "access_flags": hex(access_flags),
+        "this_class_index": this_class, "super_class_index": super_class,
+        "interfaces": interfaces, "utf8_strings": strings, "constant_pool": pool[1:],
+    }
+
+
+def inspect_pyc(data: bytes) -> dict[str, Any]:
+    if len(data) < 16:
+        raise ValueError("PYC file is too short.")
+    magic = data[:4]
+    flags = struct.unpack("<I", data[4:8])[0]
+    hash_based = bool(flags & 1)
+    report = {
+        "magic_hex": magic.hex(),
+        "current_python_magic_hex": importlib.util.MAGIC_NUMBER.hex(),
+        "matches_running_python": magic == importlib.util.MAGIC_NUMBER,
+        "flags": flags, "hash_based": hash_based, "body_size": len(data) - 16,
+        "printable_strings": extract_binary_strings(data[16:]),
+    }
+    if hash_based:
+        report["source_hash"] = data[8:16].hex(); report["check_source"] = bool(flags & 2)
+    else:
+        stamp = struct.unpack("<I", data[8:12])[0]
+        report["source_timestamp"] = stamp
+        try:
+            report["source_timestamp_iso"] = datetime.fromtimestamp(stamp, tz=timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            report["source_timestamp_iso"] = None
+        report["source_size"] = struct.unpack("<I", data[12:16])[0]
+    return report
+
+
+def inspect_elf(data: bytes) -> dict[str, Any]:
+    if not ELFTOOLS_AVAILABLE:
+        return {"error": "pyelftools is not installed"}
+    elf = ELFFile(io.BytesIO(data))
+    report: dict[str, Any] = {
+        "class_bits": elf.elfclass, "little_endian": elf.little_endian,
+        "machine": str(elf["e_machine"]), "type": str(elf["e_type"]),
+        "entry_point": hex(elf["e_entry"]), "sections": [], "segments": [],
+        "symbols": [], "needed_libraries": [], "has_dwarf": elf.has_dwarf_info(),
+    }
+    for section in elf.iter_sections():
+        report["sections"].append({
+            "name": section.name, "type": str(section["sh_type"]), "address": hex(section["sh_addr"]),
+            "offset": section["sh_offset"], "size": section["sh_size"], "flags": hex(section["sh_flags"]),
+        })
+        if hasattr(section, "iter_symbols") and len(report["symbols"]) < 10000:
+            for symbol in section.iter_symbols():
+                if len(report["symbols"]) >= 10000: break
+                report["symbols"].append({
+                    "name": symbol.name, "value": hex(symbol["st_value"]), "size": symbol["st_size"],
+                    "binding": str(symbol["st_info"]["bind"]), "type": str(symbol["st_info"]["type"]),
+                })
+    for segment in elf.iter_segments():
+        report["segments"].append({
+            "type": str(segment["p_type"]), "offset": segment["p_offset"],
+            "virtual_address": hex(segment["p_vaddr"]), "file_size": segment["p_filesz"],
+            "memory_size": segment["p_memsz"], "flags": segment["p_flags"],
+        })
+        if str(segment["p_type"]) == "PT_DYNAMIC":
+            try:
+                for tag in segment.iter_tags():
+                    if str(tag.entry.d_tag) == "DT_NEEDED":
+                        report["needed_libraries"].append(tag.needed)
+            except Exception:
+                pass
+    return report
+
+
+def sqlite_json_value(value: Any) -> Any:
+    if isinstance(value, bytes):
+        if len(value) > MAX_SQLITE_BLOB:
+            return {"type": "blob", "size": len(value), "sha256": hashlib.sha256(value).hexdigest(), "content": "[not exported: too large]"}
+        return {"type": "blob", "size": len(value), "hex": value.hex()}
+    return json_safe(value)
+
+
+def inspect_sqlite(data: bytes, include_rows: bool = True) -> dict[str, Any]:
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".sqlite", delete=False) as temp:
+            temp.write(data); temp_path = temp.name
+        uri = Path(temp_path).resolve().as_uri() + "?mode=ro&immutable=1"
+        db = sqlite3.connect(uri, uri=True)
+        db.row_factory = sqlite3.Row
+        try:
+            report: dict[str, Any] = {"pragma": {}, "tables": [], "views": [], "indexes": [], "triggers": []}
+            for pragma in ("user_version", "application_id", "page_size", "page_count", "encoding", "schema_version"):
+                try:
+                    report["pragma"][pragma] = db.execute(f"PRAGMA {pragma}").fetchone()[0]
+                except Exception:
+                    pass
+            objects = db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+            for obj in objects:
+                item = {"name": obj["name"], "table": obj["tbl_name"], "sql": obj["sql"]}
+                if obj["type"] == "table":
+                    try:
+                        columns = db.execute(
+                            'SELECT cid,name,type,"notnull",dflt_value,pk FROM pragma_table_info(?)', (obj["name"],)
+                        ).fetchall()
+                        item["columns"] = [dict(r) for r in columns]
+                    except Exception:
+                        pass
+                    if include_rows and not str(obj["name"]).startswith("sqlite_"):
+                        quoted = '"' + str(obj["name"]).replace('"', '""') + '"'
+                        try:
+                            count = db.execute(f"SELECT COUNT(*) FROM {quoted}").fetchone()[0]
+                            rows = db.execute(f"SELECT * FROM {quoted} LIMIT ?", (SQLITE_MAX_ROWS_PER_TABLE,)).fetchall()
+                            item["row_count"] = count
+                            item["rows_exported"] = len(rows)
+                            item["truncated"] = count > len(rows)
+                            item["rows"] = [{key: sqlite_json_value(row[key]) for key in row.keys()} for row in rows]
+                        except Exception as exc:
+                            item["row_export_error"] = str(exc)
+                    report["tables"].append(item)
+                elif obj["type"] == "view": report["views"].append(item)
+                elif obj["type"] == "index": report["indexes"].append(item)
+                elif obj["type"] == "trigger": report["triggers"].append(item)
+            return report
+        finally:
+            db.close()
+    finally:
+        if temp_path:
+            try: os.remove(temp_path)
+            except OSError: pass
+
+
+def inspect_media(filename: str, data: bytes) -> dict[str, Any]:
+    if not MUTAGEN_AVAILABLE:
+        return {"error": "mutagen is not installed"}
+    stream = io.BytesIO(data)
+    try: stream.name = filename
+    except Exception: pass
+    media = mutagen.File(stream, easy=False)
+    if media is None:
+        raise ValueError("Unsupported media format.")
+    report: dict[str, Any] = {"parser": type(media).__name__, "mime": list(getattr(media, "mime", [])), "info": {}, "tags": {}}
+    info = getattr(media, "info", None)
+    if info:
+        for attr in ("length", "bitrate", "sample_rate", "channels", "bits_per_sample", "codec", "codec_description", "encoder_info"):
+            if hasattr(info, attr): report["info"][attr] = json_safe(getattr(info, attr))
+        try: report["info"]["description"] = info.pprint()
+        except Exception: pass
+    tags = getattr(media, "tags", None)
+    if tags:
+        for key in tags.keys():
+            try:
+                text = str(tags[key])
+                report["tags"][str(key)] = text[:10000] + ("...[truncated]" if len(text) > 10000 else "")
+            except Exception: pass
+    return report
+
+
+def inspect_font(data: bytes) -> dict[str, Any]:
+    if not FONTTOOLS_AVAILABLE:
+        return {"error": "fonttools is not installed"}
+    font = TTFont(io.BytesIO(data), lazy=True, ignoreDecompileErrors=True)
+    try:
+        report: dict[str, Any] = {
+            "sfnt_version": str(font.sfntVersion), "flavor": font.flavor,
+            "tables": list(font.keys()), "glyph_count": len(font.getGlyphOrder()),
+            "names": [], "units_per_em": None, "vendor_id": None, "variable_axes": [],
+        }
+        if "head" in font: report["units_per_em"] = font["head"].unitsPerEm
+        if "OS/2" in font: report["vendor_id"] = str(font["OS/2"].achVendID)
+        if "name" in font:
+            seen = set()
+            for rec in font["name"].names:
+                try: value = rec.toUnicode()
+                except Exception: value = str(rec.string)
+                identity = (rec.nameID, value)
+                if identity in seen: continue
+                seen.add(identity)
+                report["names"].append({"name_id": rec.nameID, "platform_id": rec.platformID, "language_id": rec.langID, "value": value})
+        if "fvar" in font:
+            for axis in font["fvar"].axes:
+                report["variable_axes"].append({"tag": axis.axisTag, "minimum": axis.minValue, "default": axis.defaultValue, "maximum": axis.maxValue})
+        return report
+    finally:
+        font.close()
+
+
+def inspect_pcap(data: bytes) -> dict[str, Any]:
+    if not SCAPY_AVAILABLE:
+        return {"error": "scapy is not installed"}
+    endpoints = collections.Counter(); conversations = collections.Counter(); protocols = collections.Counter(); ports = collections.Counter(); dns_queries = collections.Counter()
+    packets = []; packet_count = 0
+    reader = PcapReader(io.BytesIO(data))
+    try:
+        for number, packet in enumerate(reader, 1):
+            if number > MAX_PCAP_PACKETS: break
+            packet_count += 1
+            item: dict[str, Any] = {"number": number, "length": len(packet), "summary": packet.summary()}
+            src = dst = None
+            if packet.haslayer(IP):
+                layer = packet[IP]; src, dst = layer.src, layer.dst
+                item["ip"] = {"version": 4, "source": src, "destination": dst, "ttl": layer.ttl, "protocol": layer.proto}
+            elif packet.haslayer(IPv6):
+                layer = packet[IPv6]; src, dst = layer.src, layer.dst
+                item["ip"] = {"version": 6, "source": src, "destination": dst, "hop_limit": layer.hlim}
+            if src: endpoints[src] += 1
+            if dst: endpoints[dst] += 1
+            if packet.haslayer(TCP):
+                tcp = packet[TCP]; protocols["TCP"] += 1; ports[tcp.sport] += 1; ports[tcp.dport] += 1
+                item["tcp"] = {"source_port": tcp.sport, "destination_port": tcp.dport, "sequence": tcp.seq, "acknowledgement": tcp.ack, "flags": str(tcp.flags), "window": tcp.window}
+                if src and dst: conversations[(src,tcp.sport,dst,tcp.dport,"TCP")] += 1
+            elif packet.haslayer(UDP):
+                udp = packet[UDP]; protocols["UDP"] += 1; ports[udp.sport] += 1; ports[udp.dport] += 1
+                item["udp"] = {"source_port": udp.sport, "destination_port": udp.dport, "length": udp.len}
+                if src and dst: conversations[(src,udp.sport,dst,udp.dport,"UDP")] += 1
+            if packet.haslayer(DNS):
+                protocols["DNS"] += 1; dns = packet[DNS]
+                item["dns"] = {"id": dns.id, "query_response": dns.qr, "questions": dns.qdcount, "answers": dns.ancount, "rcode": dns.rcode}
+                if dns.qr == 0 and packet.haslayer(DNSQR):
+                    try:
+                        name = packet[DNSQR].qname.decode(errors="replace").rstrip(".")
+                        dns_queries[name] += 1; item["dns"]["query"] = name
+                    except Exception: pass
+            if number <= MAX_PCAP_PACKET_DETAILS: packets.append(item)
+    finally:
+        reader.close()
+    return {
+        "packets_parsed": packet_count, "detailed_packets_saved": len(packets),
+        "protocol_counts": dict(protocols),
+        "endpoints": [{"address": a, "packets": c} for a,c in endpoints.most_common()],
+        "ports": [{"port": p, "occurrences": c} for p,c in ports.most_common()],
+        "dns_queries": [{"name": n, "count": c} for n,c in dns_queries.most_common()],
+        "conversations": [{"source": k[0], "source_port": k[1], "destination": k[2], "destination_port": k[3], "protocol": k[4], "packets": c} for k,c in conversations.most_common()],
+        "packets": packets,
+    }
+
+
+OFFICE_EXTRACTION_PREFIXES = {
+    ".docx": ("word/media/", "word/embeddings/"),
+    ".docm": ("word/media/", "word/embeddings/", "word/vbaProject.bin"),
+    ".xlsx": ("xl/media/", "xl/embeddings/"),
+    ".xlsm": ("xl/media/", "xl/embeddings/", "xl/vbaProject.bin"),
+    ".pptx": ("ppt/media/", "ppt/embeddings/"),
+    ".pptm": ("ppt/media/", "ppt/embeddings/", "ppt/vbaProject.bin"),
+}
+
+
+def append_embedded_object(objects: list[dict[str, Any]], *, kind: str, name: str, data: bytes, source: str, state: dict[str, int]) -> bool:
+    size = len(data)
+    if size > MAX_SINGLE_EMBEDDED or state["bytes"] + size > MAX_EXTRACTED_TOTAL or len(objects) >= MAX_EXTRACTED_OBJECTS:
+        return False
+    objects.append({"kind": kind, "name": name, "data": data, "source": source, "size": size, "sha256": hashlib.sha256(data).hexdigest()})
+    state["bytes"] += size
+    return True
+
+
+def extract_office_objects(data: bytes, extension: str) -> list[dict[str, Any]]:
+    prefixes = OFFICE_EXTRACTION_PREFIXES.get(extension.lower())
+    if not prefixes or not zipfile.is_zipfile(io.BytesIO(data)):
+        return []
+    objects: list[dict[str, Any]] = []; state = {"bytes": 0}
+    with zipfile.ZipFile(io.BytesIO(data), "r") as archive:
+        infos = validate_zip_info(archive)
+        for info in infos:
+            if info.is_dir(): continue
+            path = info.filename.replace("\\", "/")
+            matches = any(path == p if p.endswith(".bin") else path.startswith(p) for p in prefixes)
+            if not matches: continue
+            raw = archive.read(info)
+            kind = "office_media" if "/media/" in path else "office_embedded_object" if "/embeddings/" in path else "office_vba_project" if "vbaProject.bin" in path else "office_object"
+            append_embedded_object(objects, kind=kind, name=path, data=raw, source=extension, state=state)
+    return objects
+
+
+def extract_zip_objects(data: bytes) -> list[dict[str, Any]]:
+    objects: list[dict[str, Any]] = []; state = {"bytes": 0}
+    with zipfile.ZipFile(io.BytesIO(data), "r") as archive:
+        infos = validate_zip_info(archive)
+        for info in infos:
+            if info.is_dir(): continue
+            raw = archive.read(info)
+            if not append_embedded_object(objects, kind="archive_file", name=info.filename, data=raw, source="ZIP archive", state=state):
+                break
+    return objects
+
+
+def extract_pdf_objects(data: bytes, password: str = "") -> list[dict[str, Any]]:
+    if not PYPDF_AVAILABLE:
+        return []
+    reader = PdfReader(io.BytesIO(data))
+    if reader.is_encrypted:
+        if not password or not reader.decrypt(password): return []
+    objects: list[dict[str, Any]] = []; state = {"bytes": 0}
+    try:
+        for name, contents in reader.attachments.items():
+            for number, content in enumerate(contents, 1):
+                filename = name if len(contents) == 1 else f"{number}_{name}"
+                append_embedded_object(objects, kind="pdf_attachment", name=filename, data=bytes(content), source="PDF attachments", state=state)
+    except Exception:
+        pass
+    for page_no, page in enumerate(reader.pages, 1):
+        try:
+            for image_no, image in enumerate(page.images, 1):
+                raw = bytes(image.data)
+                name = getattr(image, "name", None) or f"image_{image_no}.bin"
+                if not append_embedded_object(objects, kind="pdf_image", name=f"page_{page_no:04d}_{name}", data=raw, source=f"PDF page {page_no}", state=state):
+                    return objects
+        except Exception:
+            pass
+    return objects
+
+
+def find_embedded_objects(filename: str, data: bytes, password: str = "") -> list[dict[str, Any]]:
+    ext = Path(filename).suffix.lower()
+    if ext == ".pdf": return extract_pdf_objects(data, password)
+    if ext in OFFICE_EXTRACTION_PREFIXES: return extract_office_objects(data, ext)
+    if ext == ".zip": return extract_zip_objects(data)
+    return []
+
+
+def inspect_uploaded_file(filename: str, data: bytes, content_type: Optional[str] = None, password: str = "") -> tuple[dict[str, Any], str]:
+    ext = Path(filename).suffix.lower()
+    report: dict[str, Any] = {"general": universal_file_info(filename, data, content_type)}
+    extracted_text = ""
+    errors: list[dict[str, str]] = []
+    try:
+        if data.startswith(b"MZ"):
+            report["portable_executable"] = inspect_pe(data)
+        elif data.startswith(b"\x7fELF"):
+            report["elf"] = inspect_elf(data)
+        elif data.startswith(b"dex\n"):
+            report["dex"] = inspect_dex(data)
+        elif data.startswith(b"SQLite format 3\x00"):
+            report["sqlite"] = inspect_sqlite(data)
+        elif data.startswith(b"\xCA\xFE\xBA\xBE"):
+            report["java_class"] = inspect_java_class(data)
+        elif ext == ".pdf":
+            report["pdf"], extracted_text = inspect_pdf(data, password)
+        elif ext in {".docx", ".docm"}:
+            report["docx"], extracted_text = inspect_docx(data)
+        elif ext in {".xlsx", ".xlsm"}:
+            report["spreadsheet"], extracted_text = inspect_xlsx(data)
+        elif ext in {".pptx", ".pptm"}:
+            report["powerpoint"], extracted_text = inspect_pptx(data)
+        elif ext in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".tif", ".tiff", ".bmp"}:
+            report["image"] = inspect_image(data)
+        elif ext == ".apk":
+            report["apk"] = inspect_apk(data); report["apk_signing"] = inspect_apk_certificates(data)
+        elif ext == ".jar":
+            report["jar"] = inspect_jar(data)
+        elif ext == ".class":
+            report["java_class"] = inspect_java_class(data)
+        elif ext == ".pyc":
+            report["python_bytecode"] = inspect_pyc(data)
+        elif ext in {".sqlite", ".sqlite3", ".db"}:
+            report["sqlite"] = inspect_sqlite(data)
+        elif ext in {".pcap", ".pcapng"}:
+            report["packet_capture"] = inspect_pcap(data)
+        elif ext in {".ttf", ".otf", ".woff", ".woff2"}:
+            report["font"] = inspect_font(data)
+        elif ext in {".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wav", ".wma", ".mp4"}:
+            report["media"] = inspect_media(filename, data)
+        elif ext == ".zip":
+            report["archive"] = inspect_zip(data)
+        elif ext == ".json":
+            text, encoding = decode_text_file(data)
+            if text is None: raise ValueError("Could not decode JSON text.")
+            report["text_encoding"] = encoding; report["json"] = json_safe(json.loads(text)); extracted_text = text
+        else:
+            text, encoding = decode_text_file(data)
+            if text is not None:
+                report["text"] = {"encoding": encoding, "characters": len(text), "lines": len(text.splitlines())}
+                extracted_text = text
+            else:
+                report["binary_strings"] = extract_binary_strings(data)
+        if zipfile.is_zipfile(io.BytesIO(data)):
+            try: report["zip_package"] = inspect_zip(data)
+            except Exception as exc: errors.append({"type": type(exc).__name__, "message": f"ZIP inspection: {exc}"})
+    except Exception as exc:
+        errors.append({"type": type(exc).__name__, "message": str(exc)})
+    if errors: report["errors"] = errors
+    return report, extracted_text
+
+
+def build_file_inspection_bundle(filename: str, data: bytes, content_type: Optional[str] = None, password: str = "") -> tuple[io.BytesIO, dict[str, Any]]:
+    report, extracted_text = inspect_uploaded_file(filename, data, content_type, password)
+    embedded = find_embedded_objects(filename, data, password)
+    # Deduplicate identical embedded payloads.
+    deduped = []
+    seen = set()
+    for obj in embedded:
+        ident = (obj["sha256"], obj["size"])
+        if ident not in seen:
+            seen.add(ident); deduped.append(obj)
+    archive = io.BytesIO(); manifest = []
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as out:
+        out.writestr("report.json", json.dumps(report, ensure_ascii=False, indent=2))
+        if extracted_text: out.writestr("extracted_text.txt", extracted_text)
+        if report.get("binary_strings"):
+            out.writestr("binary_strings.txt", "\n".join(f"0x{x['offset']:08X}  {x['text']}" for x in report["binary_strings"]))
+        for index, obj in enumerate(deduped[:MAX_EXTRACTED_OBJECTS], 1):
+            path = f"embedded/{index:04d}_{safe_embedded_path(obj['name'])}"
+            out.writestr(path, obj["data"])
+            entry = {k: obj[k] for k in ("kind", "name", "source", "size", "sha256")}; entry["archive_path"] = path
+            manifest.append(entry)
+            try:
+                embedded_report, embedded_text = inspect_uploaded_file(obj["name"], obj["data"])
+                out.writestr(f"embedded_reports/{index:04d}.json", json.dumps(embedded_report, ensure_ascii=False, indent=2))
+                if embedded_text: out.writestr(f"embedded_reports/{index:04d}.txt", embedded_text)
+            except Exception as exc:
+                entry["inspection_error"] = str(exc)
+        out.writestr("embedded_manifest.json", json.dumps({"objects_extracted": len(manifest), "objects": manifest}, ensure_ascii=False, indent=2))
+    archive.seek(0)
+    report["embedded_objects"] = {"count": len(manifest), "total_bytes": sum(x["size"] for x in manifest)}
+    return archive, report
+
+
+@file_tools.command(name="info", description="Show basic information and hashes for a file.")
+async def file_info(interaction: discord.Interaction, attachment: discord.Attachment):
+    try: data = await read_attachment_checked(attachment)
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    info = await run_blocking(universal_file_info, attachment.filename, data, attachment.content_type)
+    await send_text_result(interaction, json.dumps(info, indent=2), filename="file_info.json")
+
+
+@file_tools.command(name="hash", description="Hash an uploaded file.")
+@app_commands.choices(algorithm=CHECKSUM_CHOICES)
+async def file_hash(interaction: discord.Interaction, attachment: discord.Attachment, algorithm: app_commands.Choice[str]):
+    try: data = await read_attachment_checked(attachment)
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    digest = await run_blocking(lambda: CHECKSUM_ALGORITHMS[algorithm.value](data).hexdigest())
+    await send_text_result(interaction, digest, filename=f"{algorithm.value}.txt")
+
+
+@file_tools.command(name="gzip", description="Compress a file using gzip.")
+async def file_gzip(interaction: discord.Interaction, attachment: discord.Attachment):
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    try:
+        data = await read_attachment_checked(attachment)
+        compressed = await run_blocking(gzip.compress, data, 9)
+        await send_generated_file(interaction, compressed, safe_filename(attachment.filename) + ".gz", content=f"{len(data):,} -> {len(compressed):,} bytes")
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True)
+
+
+@file_tools.command(name="gunzip", description="Decompress a gzip file.")
+async def file_gunzip(interaction: discord.Interaction, attachment: discord.Attachment):
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    try:
+        data = await read_attachment_checked(attachment)
+        decompressed = await run_blocking(safe_gzip_decompress, data, MAX_GZIP_DECOMPRESSED)
+        filename = attachment.filename[:-3] if attachment.filename.lower().endswith(".gz") else attachment.filename + ".decompressed"
+        await send_generated_file(interaction, decompressed, filename)
+    except Exception as exc:
+        await routed_send(interaction, f"Decompression failed: {exc}", ephemeral=True)
+
+
+@file_tools.command(name="base64_encode", description="Convert a file to Base64 text.")
+async def file_base64_encode(interaction: discord.Interaction, attachment: discord.Attachment):
+    try: data = await read_attachment_checked(attachment)
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    encoded = await run_blocking(base64.b64encode, data)
+    await send_generated_file(interaction, encoded, safe_filename(attachment.filename) + ".base64.txt")
+
+
+@file_tools.command(name="base64_decode", description="Turn a Base64 text file back into binary.")
+async def file_base64_decode(interaction: discord.Interaction, attachment: discord.Attachment, filename: str = "decoded.bin"):
+    try:
+        data = await read_attachment_checked(attachment)
+        decoded = await run_blocking(strict_base64_decode, data)
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    await send_generated_file(interaction, decoded, safe_filename(filename))
+
+
+@file_tools.command(name="inspect", description="Extract as much static information as possible from a file.")
+async def file_inspect(interaction: discord.Interaction, attachment: discord.Attachment, password: str = ""):
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    try:
+        data = await read_attachment_checked(attachment, maximum=FILE_INSPECT_MAX)
+        bundle, report = await run_blocking(build_file_inspection_bundle, attachment.filename, data, attachment.content_type, password)
+        detected = [k for k in report if k not in {"general", "errors", "zip_package"}]
+        content = f"Inspection complete. Detected: `{', '.join(detected) or 'generic binary'}`"
+        await send_generated_file(interaction, bundle, safe_filename(attachment.filename) + ".inspection.zip", content=content)
+    except Exception as exc:
+        await routed_send(interaction, f"Inspection failed: {exc}", ephemeral=True)
+
+
+@file_tools.command(name="extract", description="Extract embedded files, media and objects.")
+async def file_extract(interaction: discord.Interaction, attachment: discord.Attachment, password: str = ""):
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    try:
+        data = await read_attachment_checked(attachment, maximum=FILE_INSPECT_MAX)
+        objects = await run_blocking(find_embedded_objects, attachment.filename, data, password)
+        if not objects:
+            await routed_send(interaction, "No extractable embedded objects were found.", ephemeral=True); return
+        archive = io.BytesIO(); manifest = []; total = 0
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as out:
+            seen = set()
+            for index, obj in enumerate(objects, 1):
+                ident = (obj["sha256"], obj["size"])
+                if ident in seen: continue
+                seen.add(ident)
+                if total + obj["size"] > MAX_EXTRACTED_TOTAL: break
+                name = f"{index:04d}_{safe_embedded_path(obj['name'])}"
+                out.writestr(name, obj["data"]); total += obj["size"]
+                manifest.append({"file": name, "kind": obj["kind"], "size": obj["size"], "sha256": obj["sha256"]})
+            out.writestr("manifest.json", json.dumps(manifest, indent=2))
+        archive.seek(0)
+        await send_generated_file(interaction, archive, safe_filename(attachment.filename) + ".extracted.zip", content=f"Extracted **{len(manifest)}** objects ({total:,} bytes).")
+    except Exception as exc:
+        await routed_send(interaction, f"Extraction failed: {exc}", ephemeral=True)
+
+
+bot.tree.add_command(file_tools)
+
+
+# ============================================================
+# MODERN CRYPTOGRAPHY
+# ============================================================
+
+crypto_tools = app_commands.Group(name="crypto", description="Modern cryptographic utilities.")
+
+
+def require_crypto() -> None:
+    if not CRYPTOGRAPHY_AVAILABLE:
+        raise ValueError("Install the cryptography package: pip install -U cryptography")
+
+
+def require_key_size(key: bytes, expected: int, name: str = "key") -> bytes:
+    if len(key) != expected:
+        raise ValueError(f"{name} must contain exactly {expected} bytes.")
+    return key
+
+
+def require_min_size(data: bytes, minimum: int, name: str) -> bytes:
+    if len(data) < minimum:
+        raise ValueError(f"{name} is too short or damaged.")
+    return data
+
+
+def parse_crypto_package(package: str, prefix: str, fields: int) -> list[str]:
+    parts = package.strip().split(".")
+    if len(parts) != fields + 1 or parts[0] != prefix:
+        raise ValueError(f"Invalid {prefix} package.")
+    return parts[1:]
+
+
+def derive_scrypt_key(password: str, salt: bytes) -> bytes:
+    require_crypto()
+    return Scrypt(salt=salt, length=32, n=2**14, r=8, p=1).derive(password.encode())
+
+
+@crypto_tools.command(name="random_key", description="Generate cryptographically random key material.")
+@app_commands.choices(encoding=[app_commands.Choice(name="Base64", value="base64"), app_commands.Choice(name="Hex", value="hex")])
+async def crypto_random_key(interaction: discord.Interaction, bytes_count: app_commands.Range[int, 8, 1024] = 32, encoding: Optional[app_commands.Choice[str]] = None):
+    raw = secrets.token_bytes(bytes_count)
+    value = b64e(raw) if encoding is None or encoding.value == "base64" else raw.hex()
+    await send_text_result(interaction, value, filename="random_key.txt")
+
+
+@crypto_tools.command(name="fingerprint", description="Create a SHA-256 fingerprint for text or a key.")
+async def crypto_fingerprint(interaction: discord.Interaction, data: str):
+    digest = hashlib.sha256(data.encode()).hexdigest().upper()
+    await send_text_result(interaction, ":".join(digest[i:i+4] for i in range(0, len(digest), 4)))
+
+
+@crypto_tools.command(name="aes_keygen", description="Generate an AES-256-GCM key.")
+async def aes_keygen(interaction: discord.Interaction):
+    await send_text_result(interaction, b64e(secrets.token_bytes(32)))
+
+
+@crypto_tools.command(name="aes_encrypt", description="Encrypt text with AES-256-GCM.")
+async def aes_encrypt(interaction: discord.Interaction, text: str, key: str):
+    try:
+        require_crypto(); raw_key = require_key_size(b64d(key), 32, "AES-256 key")
+        nonce = os.urandom(12); cipher = AESGCM(raw_key).encrypt(nonce, text.encode(), None)
+        result = f"AESGCM1.{b64e(nonce)}.{b64e(cipher)}"
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    await send_text_result(interaction, result, filename="aes_ciphertext.txt")
+
+
+@crypto_tools.command(name="aes_decrypt", description="Decrypt an AES-256-GCM package.")
+async def aes_decrypt(interaction: discord.Interaction, package: str, key: str):
+    try:
+        require_crypto(); raw_key = require_key_size(b64d(key), 32, "AES-256 key")
+        nonce_s, cipher_s = parse_crypto_package(package, "AESGCM1", 2)
+        nonce = require_key_size(b64d(nonce_s), 12, "AES-GCM nonce")
+        cipher = require_min_size(b64d(cipher_s), 16, "AES-GCM ciphertext")
+        result = AESGCM(raw_key).decrypt(nonce, cipher, None).decode()
+    except InvalidTag:
+        await routed_send(interaction, "Wrong key or damaged ciphertext.", ephemeral=True); return
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    await send_text_result(interaction, result, filename="aes_plaintext.txt")
+
+
+@crypto_tools.command(name="chacha_keygen", description="Generate a ChaCha20-Poly1305 key.")
+async def chacha_keygen(interaction: discord.Interaction):
+    await send_text_result(interaction, b64e(secrets.token_bytes(32)))
+
+
+@crypto_tools.command(name="chacha_encrypt", description="Encrypt text with ChaCha20-Poly1305.")
+async def chacha_encrypt(interaction: discord.Interaction, text: str, key: str):
+    try:
+        require_crypto(); raw_key = require_key_size(b64d(key), 32, "ChaCha20-Poly1305 key")
+        nonce = os.urandom(12); cipher = ChaCha20Poly1305(raw_key).encrypt(nonce, text.encode(), None)
+        result = f"CHACHA1.{b64e(nonce)}.{b64e(cipher)}"
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    await send_text_result(interaction, result)
+
+
+@crypto_tools.command(name="chacha_decrypt", description="Decrypt a ChaCha20-Poly1305 package.")
+async def chacha_decrypt(interaction: discord.Interaction, package: str, key: str):
+    try:
+        require_crypto(); raw_key = require_key_size(b64d(key), 32, "ChaCha20-Poly1305 key")
+        nonce_s, cipher_s = parse_crypto_package(package, "CHACHA1", 2)
+        nonce = require_key_size(b64d(nonce_s), 12, "ChaCha20-Poly1305 nonce")
+        cipher = require_min_size(b64d(cipher_s), 16, "ChaCha20-Poly1305 ciphertext")
+        result = ChaCha20Poly1305(raw_key).decrypt(nonce, cipher, None).decode()
+    except InvalidTag:
+        await routed_send(interaction, "Wrong key or damaged ciphertext.", ephemeral=True); return
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    await send_text_result(interaction, result)
+
+
+@crypto_tools.command(name="password_encrypt", description="Encrypt text with a password using Scrypt + AES-256-GCM.")
+async def password_encrypt(interaction: discord.Interaction, text: str, password: str):
+    if len(password) < 8:
+        await routed_send(interaction, "Use a password of at least 8 characters.", ephemeral=True); return
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    try:
+        def work():
+            salt = os.urandom(16); key = derive_scrypt_key(password, salt); nonce = os.urandom(12)
+            cipher = AESGCM(key).encrypt(nonce, text.encode(), None)
+            return f"PASSAES1.{b64e(salt)}.{b64e(nonce)}.{b64e(cipher)}"
+        result = await run_blocking(work)
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    await send_text_result(interaction, result)
+
+
+@crypto_tools.command(name="password_decrypt", description="Decrypt a password-encrypted package.")
+async def password_decrypt(interaction: discord.Interaction, package: str, password: str):
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    try:
+        salt_s, nonce_s, cipher_s = parse_crypto_package(package, "PASSAES1", 3)
+        salt = require_key_size(b64d(salt_s), 16, "Scrypt salt")
+        nonce = require_key_size(b64d(nonce_s), 12, "AES-GCM nonce")
+        cipher = require_min_size(b64d(cipher_s), 16, "AES-GCM ciphertext")
+        def work(): return AESGCM(derive_scrypt_key(password, salt)).decrypt(nonce, cipher, None).decode()
+        result = await run_blocking(work)
+    except InvalidTag:
+        await routed_send(interaction, "Wrong password or damaged ciphertext.", ephemeral=True); return
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    await send_text_result(interaction, result)
+
+
+@crypto_tools.command(name="hmac_keygen", description="Generate a 256-bit HMAC key.")
+async def hmac_keygen(interaction: discord.Interaction):
+    await send_text_result(interaction, b64e(secrets.token_bytes(32)))
+
+
+@crypto_tools.command(name="hmac_create", description="Create HMAC-SHA256 for text.")
+async def hmac_create(interaction: discord.Interaction, text: str, key: str):
+    try:
+        require_crypto(); raw_key = b64d(key)
+        if len(raw_key) < 16: raise ValueError("HMAC key should be at least 16 bytes.")
+        signer = hmac.HMAC(raw_key, hashes.SHA256()); signer.update(text.encode()); tag = signer.finalize()
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    await send_text_result(interaction, b64e(tag))
+
+
+@crypto_tools.command(name="hmac_verify", description="Verify HMAC-SHA256 for text.")
+async def hmac_verify(interaction: discord.Interaction, text: str, key: str, tag: str):
+    try:
+        require_crypto(); raw_key = b64d(key)
+        if len(raw_key) < 16: raise ValueError("HMAC key should be at least 16 bytes.")
+        raw_tag = require_key_size(b64d(tag), 32, "HMAC-SHA256 tag")
+        signer = hmac.HMAC(raw_key, hashes.SHA256()); signer.update(text.encode()); signer.verify(raw_tag)
+        ok = True
+    except InvalidSignature:
+        ok = False
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    await routed_send(interaction, "**VALID**" if ok else "**INVALID**", ephemeral=True)
+
+
+@crypto_tools.command(name="x25519_keygen", description="Generate an X25519 key pair.")
+async def x25519_keygen(interaction: discord.Interaction):
+    try:
+        require_crypto(); private = x25519.X25519PrivateKey.generate(); public = private.public_key()
+        private_raw = private.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+        public_raw = public.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        result = f"PRIVATE={b64e(private_raw)}\nPUBLIC={b64e(public_raw)}"
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    await send_text_result(interaction, result)
+
+
+@crypto_tools.command(name="x25519_derive", description="Derive a session key from X25519 keys using HKDF-SHA256.")
+async def x25519_derive(interaction: discord.Interaction, private_key: str, peer_public_key: str, context: str = "discord-bot-session"):
+    try:
+        require_crypto(); priv = x25519.X25519PrivateKey.from_private_bytes(require_key_size(b64d(private_key), 32, "X25519 private key"))
+        pub = x25519.X25519PublicKey.from_public_bytes(require_key_size(b64d(peer_public_key), 32, "X25519 public key"))
+        shared = priv.exchange(pub)
+        derived = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=context.encode()).derive(shared)
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    await send_text_result(interaction, b64e(derived))
+
+
+@crypto_tools.command(name="ed25519_keygen", description="Generate an Ed25519 signing key pair.")
+async def ed25519_keygen(interaction: discord.Interaction):
+    try:
+        require_crypto(); private = ed25519.Ed25519PrivateKey.generate(); public = private.public_key()
+        private_raw = private.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+        public_raw = public.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    await send_text_result(interaction, f"PRIVATE={b64e(private_raw)}\nPUBLIC={b64e(public_raw)}")
+
+
+@crypto_tools.command(name="sign", description="Sign text using Ed25519.")
+async def ed25519_sign(interaction: discord.Interaction, text: str, private_key: str):
+    try:
+        require_crypto(); private = ed25519.Ed25519PrivateKey.from_private_bytes(require_key_size(b64d(private_key), 32, "Ed25519 private key")); signature = private.sign(text.encode())
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    await send_text_result(interaction, b64e(signature))
+
+
+@crypto_tools.command(name="verify_signature", description="Verify an Ed25519 signature.")
+async def ed25519_verify(interaction: discord.Interaction, text: str, public_key: str, signature: str):
+    try:
+        require_crypto(); public = ed25519.Ed25519PublicKey.from_public_bytes(require_key_size(b64d(public_key), 32, "Ed25519 public key")); signature_raw = require_key_size(b64d(signature), 64, "Ed25519 signature"); public.verify(signature_raw, text.encode()); ok = True
+    except InvalidSignature: ok = False
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    await routed_send(interaction, "**VALID**" if ok else "**INVALID**", ephemeral=True)
+
+
+@crypto_tools.command(name="rsa_keygen", description="Generate a 2048-bit RSA key pair.")
+async def rsa_keygen(interaction: discord.Interaction):
+    if not CRYPTOGRAPHY_AVAILABLE:
+        await routed_send(interaction, "Install the cryptography package first.", ephemeral=True); return
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    try:
+        def work():
+            private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            private_pem = private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+            public_pem = private.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+            return private_pem, public_pem
+        private_pem, public_pem = await run_blocking(work)
+        out = b"# PRIVATE KEY\n" + private_pem + b"\n# PUBLIC KEY\n" + public_pem
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    await send_generated_file(interaction, out, "rsa_keypair.pem", content="RSA key pair generated. Keep the private key secret.")
+
+
+@crypto_tools.command(name="rsa_hybrid_encrypt", description="Encrypt text using RSA-OAEP + AES-256-GCM.")
+async def rsa_hybrid_encrypt(interaction: discord.Interaction, text: str, public_key_b64: str):
+    try:
+        require_crypto(); public_pem = b64d(public_key_b64); public = serialization.load_pem_public_key(public_pem)
+        if not isinstance(public, rsa.RSAPublicKey): raise ValueError("Public key is not RSA.")
+        aes_key = os.urandom(32); nonce = os.urandom(12); cipher = AESGCM(aes_key).encrypt(nonce, text.encode(), None)
+        wrapped = public.encrypt(aes_key, padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+        result = f"RSAHYB1.{b64e(wrapped)}.{b64e(nonce)}.{b64e(cipher)}"
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    await send_text_result(interaction, result)
+
+
+@crypto_tools.command(name="rsa_hybrid_decrypt", description="Decrypt an RSA-OAEP + AES-256-GCM package.")
+async def rsa_hybrid_decrypt(interaction: discord.Interaction, package: str, private_key_b64: str):
+    try:
+        require_crypto(); private = serialization.load_pem_private_key(b64d(private_key_b64), password=None)
+        if not isinstance(private, rsa.RSAPrivateKey): raise ValueError("Private key is not RSA.")
+        wrapped_s, nonce_s, cipher_s = parse_crypto_package(package, "RSAHYB1", 3)
+        wrapped = b64d(wrapped_s)
+        nonce = require_key_size(b64d(nonce_s), 12, "AES-GCM nonce")
+        cipher = require_min_size(b64d(cipher_s), 16, "AES-GCM ciphertext")
+        aes_key = private.decrypt(wrapped, padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+        require_key_size(aes_key, 32, "unwrapped AES key")
+        result = AESGCM(aes_key).decrypt(nonce, cipher, None).decode()
+    except InvalidTag:
+        await routed_send(interaction, "Damaged package or wrong key.", ephemeral=True); return
+    except Exception as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    await send_text_result(interaction, result)
+
+
+bot.tree.add_command(crypto_tools)
+
+
+# ============================================================
+# SOUND / VOICE
+# ============================================================
+
+sound_group = app_commands.Group(
+    name="sound",
+    description="Play local sound effects in server voice channels.",
+    guild_only=True,
+    allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=False, private_channel=False),
+    allowed_installs=app_commands.AppInstallationType(guild=True, user=False),
+)
+VOICE_LOCKS: dict[int, asyncio.Lock] = {}
+LAST_VOICE_ERRORS: dict[int, str] = {}
+
+
+@dataclass(frozen=True)
+class SoundEntry:
+    label: str
+    path: Path
+    origin: str
+    size_bytes: int
+    folder: str
+
+
+# The sound library is scanned in the background.  Entries are published as
+# soon as they are discovered, so /sound play does not have to wait for a
+# large shortcut tree to finish loading.
+_SOUND_CATALOG_INDEX: dict[str, SoundEntry] = {}
+_SOUND_CATALOG_CACHE: tuple[SoundEntry, ...] = ()
+_SOUND_CATALOG_CACHE_TIME = 0.0
+_SOUND_CATALOG_LOCK = threading.RLock()
+_SOUND_SCAN_WARNINGS: tuple[str, ...] = ()
+_SOUND_SCAN_RUNNING = False
+_SOUND_SCAN_COMPLETE = False
+_SOUND_SCAN_GENERATION = 0
+_SOUND_SCAN_STARTED_AT = 0.0
+_SOUND_SCAN_FINISHED_AT = 0.0
+_SOUND_SCAN_THREAD: Optional[threading.Thread] = None
+
+
+def _sound_sort_key(entry: SoundEntry):
+    # Requested ordering: smallest files first, then a stable name order.
+    return (entry.size_bytes, entry.label.casefold(), os.path.normcase(str(entry.path)))
+
+
+def _sound_entry_key(entry: SoundEntry) -> str:
+    # Keep different shortcut/folder aliases to the same physical audio file.
+    return os.path.normcase(str(entry.path)) + "\0" + entry.label.casefold()
+
+
+def _sound_folder_from_label(label: str, origin: str) -> str:
+    normalized = re.sub(r"\s*»\s*", "/", label).replace("\\", "/")
+    parts = [part.strip() for part in normalized.split("/") if part.strip()]
+    if len(parts) > 1:
+        return "/".join(parts[:-1])
+    if origin == "script directory":
+        return "(script)"
+    if origin.startswith("shortcut:"):
+        return "(shortcuts)"
+    return "(root)"
+
+
+def _publish_sound_entry(entry: SoundEntry, generation: int) -> None:
+    """Publish one discovered sound without re-sorting the whole library.
+
+    The old implementation rebuilt a sorted tuple for every discovered file,
+    which becomes O(n^2 log n) for large libraries and can make startup appear
+    to freeze or run out of resources.  The index is O(1) to update; snapshots
+    are sorted only when a command actually requests the current catalog or
+    when the scan completes.
+    """
+    global _SOUND_CATALOG_CACHE_TIME
+    with _SOUND_CATALOG_LOCK:
+        if generation != _SOUND_SCAN_GENERATION:
+            return
+        _SOUND_CATALOG_INDEX[_sound_entry_key(entry)] = entry
+        _SOUND_CATALOG_CACHE_TIME = time.monotonic()
+
+
+class _ProgressSoundList(list[SoundEntry]):
+    def __init__(self, callback=None):
+        super().__init__()
+        self._callback = callback
+
+    def append(self, item: SoundEntry) -> None:
+        super().append(item)
+        if self._callback is not None:
+            self._callback(item)
+
+
+def _usable_sound_file(path: Path) -> Optional[Path]:
+    """Return a resolved, readable audio file or None."""
+    try:
+        resolved = path.expanduser().resolve(strict=True)
+        if not resolved.is_file():
+            return None
+        if resolved.suffix.lower() not in SOUND_EXTENSIONS:
+            return None
+        size = resolved.stat().st_size
+        if size <= 0 or size > MAX_SOUND_FILE_BYTES:
+            return None
+        return resolved
+    except (OSError, RuntimeError):
+        return None
+
+
+def _short_sound_label(label: str, path: Path) -> str:
+    label = re.sub(r"\s+", " ", str(label)).strip()
+    label = label.replace("\n", " ").replace("\r", " ")
+    if not label:
+        label = path.name
+    # Discord autocomplete choice names/values are limited to 100 characters.
+    if len(label) > 96:
+        digest = hashlib.sha1(str(path).encode("utf-8", "replace"), usedforsecurity=False).hexdigest()[:8]
+        label = label[:84].rstrip() + "…#" + digest
+    return label
+
+
+def _add_sound_entry(
+    entries: list[SoundEntry],
+    label_counts: dict[str, int],
+    *,
+    path: Path,
+    label: str,
+    origin: str,
+) -> bool:
+    if len(entries) >= MAX_SOUND_CATALOG_FILES:
+        return False
+    resolved = _usable_sound_file(path)
+    if resolved is None:
+        return True
+    base = _short_sound_label(label, resolved)
+    key = base.casefold()
+    count = label_counts.get(key, 0) + 1
+    label_counts[key] = count
+    final_label = base
+    if count > 1:
+        suffix = f" ({count})"
+        final_label = base[: max(1, 100 - len(suffix))] + suffix
+    try:
+        size = resolved.stat().st_size
+    except OSError:
+        return True
+    folder = _sound_folder_from_label(final_label, origin)
+    entries.append(SoundEntry(final_label, resolved, origin, size, folder))
+    return len(entries) < MAX_SOUND_CATALOG_FILES
+
+
+def _resolve_windows_lnk(path: Path) -> Optional[Path]:
+    """Resolve a Windows .lnk without requiring pywin32.
+
+    WScript.Shell is part of Windows. Resolution is performed without shell=True,
+    and the result is only accepted later if it is an audio file or directory.
+    """
+    if os.name != "nt":
+        return None
+    powershell = shutil.which("powershell") or shutil.which("pwsh")
+    if not powershell:
+        return None
+    escaped = str(path.resolve()).replace("'", "''")
+    script = (
+        "$ErrorActionPreference='Stop'; "
+        f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{escaped}'); "
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+        "Write-Output $s.TargetPath"
+    )
+    try:
+        result = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+            check=False,
+            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    target = result.stdout.strip().splitlines()
+    if not target:
+        return None
+    raw = os.path.expandvars(target[-1].strip().strip('"'))
+    return Path(raw) if raw else None
+
+
+def _resolve_file_url_shortcut(path: Path) -> Optional[Path]:
+    """Resolve a Windows Internet Shortcut only when it points to a local file:// path."""
+    try:
+        if path.stat().st_size > 64 * 1024:
+            return None
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = re.search(r"(?im)^URL\s*=\s*(.+?)\s*$", text)
+    if not match:
+        return None
+    value = match.group(1).strip()
+    parsed = urllib.parse.urlparse(value)
+    if parsed.scheme.casefold() != "file":
+        # Remote HTTP/HTTPS shortcuts are intentionally not fetched.
+        return None
+    try:
+        local = urllib.request.url2pathname(urllib.parse.unquote(parsed.path))
+    except Exception:
+        return None
+    if os.name == "nt":
+        if parsed.netloc:
+            local = "\\\\" + parsed.netloc + local.replace("/", "\\")
+        elif re.match(r"^/[A-Za-z]:", local):
+            local = local[1:]
+    return Path(local) if local else None
+
+
+def _resolve_sound_shortcut(path: Path) -> Optional[Path]:
+    suffix = path.suffix.casefold()
+    if suffix == ".lnk":
+        return _resolve_windows_lnk(path)
+    if suffix == ".url":
+        return _resolve_file_url_shortcut(path)
+    return None
+
+
+def _scan_audio_target_directory(
+    root: Path,
+    *,
+    source_name: str,
+    entries: list[SoundEntry],
+    label_counts: dict[str, int],
+    visited_dirs: set[str],
+    warnings: list[str],
+    depth: int = 0,
+    relative_prefix: Path = Path(),
+) -> None:
+    if depth > MAX_SOUND_SCAN_DEPTH or len(entries) >= MAX_SOUND_CATALOG_FILES:
+        return
+    try:
+        resolved_root = root.expanduser().resolve(strict=True)
+        if not resolved_root.is_dir():
+            return
+    except (OSError, RuntimeError):
+        return
+    key = os.path.normcase(str(resolved_root))
+    if key in visited_dirs:
+        return
+    visited_dirs.add(key)
+    try:
+        children = list(resolved_root.iterdir())
+    except OSError as exc:
+        warnings.append(f"Cannot scan {source_name}: {type(exc).__name__}")
+        return
+
+    audio_children: list[tuple[int, Path, Path]] = []
+    directory_children: list[Path] = []
+    for child in children:
+        audio = _usable_sound_file(child)
+        if audio is not None:
+            try:
+                audio_children.append((audio.stat().st_size, child, audio))
+            except OSError:
+                pass
+            continue
+        try:
+            if child.is_dir():
+                directory_children.append(child)
+        except OSError:
+            pass
+
+    # Publish smaller files from this directory before larger ones.
+    for _, child, audio in sorted(audio_children, key=lambda item: (item[0], item[1].name.casefold())):
+        if len(entries) >= MAX_SOUND_CATALOG_FILES:
+            return
+        rel = relative_prefix / child.name
+        _add_sound_entry(
+            entries,
+            label_counts,
+            path=audio,
+            label=f"{source_name} » {rel.as_posix()}",
+            origin=f"folder shortcut: {source_name}",
+        )
+
+    for child in sorted(directory_children, key=lambda p: p.name.casefold()):
+        if len(entries) >= MAX_SOUND_CATALOG_FILES:
+            return
+        _scan_audio_target_directory(
+            child,
+            source_name=source_name,
+            entries=entries,
+            label_counts=label_counts,
+            visited_dirs=visited_dirs,
+            warnings=warnings,
+            depth=depth + 1,
+            relative_prefix=relative_prefix / child.name,
+        )
+
+
+def _build_sound_catalog(progress_callback=None) -> tuple[tuple[SoundEntry, ...], tuple[str, ...]]:
+    entries: list[SoundEntry] = _ProgressSoundList(progress_callback)
+    labels: dict[str, int] = {}
+    warnings: list[str] = []
+    visited_dirs: set[str] = set()
+
+    # Real audio files beside the bot are indexed first.  Each discovered entry
+    # is published immediately; the visible cache is always sorted by size.
+    try:
+        local_candidates: list[tuple[int, Path]] = []
+        for path in SCRIPT_DIRECTORY.iterdir():
+            try:
+                if path.is_symlink():
+                    continue
+                usable = _usable_sound_file(path)
+                if usable is not None:
+                    local_candidates.append((usable.stat().st_size, path))
+            except OSError:
+                continue
+        for _, path in sorted(local_candidates, key=lambda item: (item[0], item[1].name.casefold())):
+            if len(entries) >= MAX_SOUND_CATALOG_FILES:
+                break
+            _add_sound_entry(entries, labels, path=path, label=path.name, origin="script directory")
+    except OSError as exc:
+        warnings.append(f"Cannot scan script directory: {type(exc).__name__}")
+
+    shortcut_root = SOUND_SHORTCUTS_DIRECTORY
+    if not shortcut_root.exists():
+        return tuple(sorted(entries, key=_sound_sort_key)), tuple(warnings)
+    if not shortcut_root.is_dir():
+        warnings.append("mp3shortcuts exists but is not a directory")
+        return tuple(sorted(entries, key=_sound_sort_key)), tuple(warnings)
+
+    shortcut_count = 0
+
+    def scan_container(directory: Path, depth: int = 0) -> None:
+        nonlocal shortcut_count
+        if depth > MAX_SOUND_SCAN_DEPTH or len(entries) >= MAX_SOUND_CATALOG_FILES:
+            return
+        try:
+            resolved_directory = directory.resolve(strict=True)
+            raw_children = list(resolved_directory.iterdir())
+        except (OSError, RuntimeError) as exc:
+            warnings.append(f"Cannot scan mp3shortcuts item: {type(exc).__name__}")
+            return
+
+        # Process immediately-available audio from this directory from smallest
+        # to largest before following shortcuts/subdirectories.
+        audio_children: list[tuple[int, Path, Path]] = []
+        other_children: list[Path] = []
+        for item in raw_children:
+            audio = _usable_sound_file(item)
+            if audio is not None:
+                try:
+                    audio_children.append((audio.stat().st_size, item, audio))
+                except OSError:
+                    pass
+            else:
+                other_children.append(item)
+
+        for _, item, audio in sorted(audio_children, key=lambda value: (value[0], value[1].name.casefold())):
+            if len(entries) >= MAX_SOUND_CATALOG_FILES:
+                return
+            try:
+                rel = item.relative_to(shortcut_root)
+            except ValueError:
+                rel = Path(item.name)
+            _add_sound_entry(
+                entries,
+                labels,
+                path=audio,
+                label=f"mp3shortcuts » {rel.as_posix()}",
+                origin="mp3shortcuts file",
+            )
+
+        for item in sorted(other_children, key=lambda p: p.name.casefold()):
+            if len(entries) >= MAX_SOUND_CATALOG_FILES:
+                return
+
+            suffix = item.suffix.casefold()
+            if suffix in {".lnk", ".url"}:
+                shortcut_count += 1
+                if shortcut_count > MAX_SOUND_SHORTCUTS:
+                    warnings.append(f"Shortcut scan stopped after {MAX_SOUND_SHORTCUTS} shortcuts")
+                    return
+                target = _resolve_sound_shortcut(item)
+                if target is None:
+                    warnings.append(f"Could not resolve shortcut: {item.name}")
+                    continue
+                audio_target = _usable_sound_file(target)
+                if audio_target is not None:
+                    _add_sound_entry(
+                        entries,
+                        labels,
+                        path=audio_target,
+                        label=item.stem,
+                        origin=f"shortcut: {item.name}",
+                    )
+                    continue
+                try:
+                    target_is_dir = target.expanduser().resolve(strict=True).is_dir()
+                except (OSError, RuntimeError):
+                    target_is_dir = False
+                if target_is_dir:
+                    _scan_audio_target_directory(
+                        target,
+                        source_name=item.stem,
+                        entries=entries,
+                        label_counts=labels,
+                        visited_dirs=visited_dirs,
+                        warnings=warnings,
+                    )
+                else:
+                    warnings.append(f"Shortcut target is not a supported audio file/folder: {item.name}")
+                continue
+
+            try:
+                is_dir = item.is_dir()
+            except OSError:
+                is_dir = False
+            if is_dir:
+                scan_container(item, depth + 1)
+
+    scan_container(shortcut_root)
+    return tuple(sorted(entries, key=_sound_sort_key)), tuple(warnings[:50])
+
+
+def _sound_scan_worker(generation: int) -> None:
+    global _SOUND_CATALOG_CACHE, _SOUND_CATALOG_CACHE_TIME, _SOUND_SCAN_WARNINGS
+    global _SOUND_SCAN_RUNNING, _SOUND_SCAN_COMPLETE, _SOUND_SCAN_FINISHED_AT
+
+    def publish(entry: SoundEntry) -> None:
+        _publish_sound_entry(entry, generation)
+
+    try:
+        catalog, warnings = _build_sound_catalog(progress_callback=publish)
+    except Exception as exc:
+        logger.exception("Background sound-library scan failed")
+        catalog = ()
+        warnings = (f"Background scan failed: {type(exc).__name__}: {exc}",)
+
+    with _SOUND_CATALOG_LOCK:
+        if generation != _SOUND_SCAN_GENERATION:
+            return
+        # The completed scan becomes authoritative, removing stale paths from a
+        # previous refresh while preserving the requested smallest-first order.
+        _SOUND_CATALOG_INDEX.clear()
+        for entry in catalog:
+            _SOUND_CATALOG_INDEX[_sound_entry_key(entry)] = entry
+        _SOUND_CATALOG_CACHE = tuple(sorted(_SOUND_CATALOG_INDEX.values(), key=_sound_sort_key))
+        _SOUND_SCAN_WARNINGS = warnings
+        _SOUND_CATALOG_CACHE_TIME = time.monotonic()
+        _SOUND_SCAN_RUNNING = False
+        _SOUND_SCAN_COMPLETE = True
+        _SOUND_SCAN_FINISHED_AT = time.monotonic()
+
+
+def start_sound_scan(force: bool = False) -> bool:
+    """Start a non-blocking library scan.
+
+    The previous catalog stays usable during refreshes, while newly discovered
+    entries are published immediately.
+    """
+    global _SOUND_SCAN_RUNNING, _SOUND_SCAN_COMPLETE, _SOUND_SCAN_GENERATION
+    global _SOUND_SCAN_STARTED_AT, _SOUND_SCAN_THREAD
+
+    with _SOUND_CATALOG_LOCK:
+        now = time.monotonic()
+        if _SOUND_SCAN_RUNNING:
+            return False
+        if (
+            not force
+            and _SOUND_SCAN_COMPLETE
+            and _SOUND_CATALOG_CACHE_TIME > 0
+            and now - _SOUND_CATALOG_CACHE_TIME < SOUND_CATALOG_TTL
+        ):
+            return False
+
+        _SOUND_SCAN_GENERATION += 1
+        generation = _SOUND_SCAN_GENERATION
+        _SOUND_SCAN_RUNNING = True
+        _SOUND_SCAN_COMPLETE = False
+        _SOUND_SCAN_STARTED_AT = now
+        thread = threading.Thread(
+            target=_sound_scan_worker,
+            args=(generation,),
+            name="sound-library-scan",
+            daemon=True,
+        )
+        _SOUND_SCAN_THREAD = thread
+        thread.start()
+        return True
+
+
+def get_sound_catalog(force: bool = False, wait: bool = False, timeout: float = 0.0) -> tuple[SoundEntry, ...]:
+    try:
+        start_sound_scan(force=force)
+    except Exception:
+        # Sound indexing is optional and must never take the rest of the bot
+        # down.  Commands can still resolve an exact sound on demand.
+        logger.exception("Could not start the sound-library scanner")
+
+    with _SOUND_CATALOG_LOCK:
+        thread = _SOUND_SCAN_THREAD
+
+    if wait and thread is not None and thread.is_alive():
+        thread.join(timeout=None if timeout <= 0 else timeout)
+
+    with _SOUND_CATALOG_LOCK:
+        if _SOUND_SCAN_RUNNING:
+            # Newly discovered files are immediately visible to /sound play,
+            # but sorting happens only when somebody asks for the catalog.
+            values = tuple(_SOUND_CATALOG_INDEX.values())
+        else:
+            values = tuple(_SOUND_CATALOG_CACHE)
+
+    return tuple(sorted(values, key=_sound_sort_key))
+
+
+def sound_scan_status() -> tuple[bool, bool, int]:
+    with _SOUND_CATALOG_LOCK:
+        count = len(_SOUND_CATALOG_INDEX) if _SOUND_SCAN_RUNNING else len(_SOUND_CATALOG_CACHE)
+        return _SOUND_SCAN_RUNNING, _SOUND_SCAN_COMPLETE, count
+
+
+def get_sound_files() -> list[Path]:
+    """Compatibility helper returning currently discovered unique targets."""
+    result: list[Path] = []
+    seen: set[str] = set()
+    for entry in get_sound_catalog():
+        key = os.path.normcase(str(entry.path))
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(entry.path)
+    return result
+
+
+def _publish_on_demand(path: Path, label: str, origin: str) -> Optional[SoundEntry]:
+    resolved = _usable_sound_file(path)
+    if resolved is None:
+        return None
+    try:
+        size = resolved.stat().st_size
+    except OSError:
+        return None
+    base = _short_sound_label(label, resolved)
+    folder = _sound_folder_from_label(base, origin)
+    entry = SoundEntry(base, resolved, origin, size, folder)
+    with _SOUND_CATALOG_LOCK:
+        _SOUND_CATALOG_INDEX[_sound_entry_key(entry)] = entry
+        global _SOUND_CATALOG_CACHE, _SOUND_CATALOG_CACHE_TIME
+        _SOUND_CATALOG_CACHE = tuple(sorted(_SOUND_CATALOG_INDEX.values(), key=_sound_sort_key))
+        _SOUND_CATALOG_CACHE_TIME = time.monotonic()
+    return entry
+
+
+def _find_sound_on_demand(name: str) -> list[SoundEntry]:
+    """Find an exact sound while the background catalog is still scanning.
+
+    This is intentionally an exact-name search, not an arbitrary path loader.
+    It only traverses the script directory and targets reachable through the
+    mp3shortcuts tree.
+    """
+    requested = name.casefold().strip()
+    requested_leaf = re.split(r"[\\/»]", name)[-1].strip().casefold()
+    matches: dict[str, SoundEntry] = {}
+    visited_dirs: set[str] = set()
+    nodes = 0
+    shortcut_count = 0
+    max_nodes = 20000
+
+    def maybe_add(path: Path, label: str, origin: str) -> None:
+        nonlocal matches
+        usable = _usable_sound_file(path)
+        if usable is None:
+            return
+        candidates = {usable.name.casefold(), usable.stem.casefold(), label.casefold()}
+        if requested not in candidates and requested_leaf not in candidates:
+            return
+        entry = _publish_on_demand(usable, label, origin)
+        if entry is not None:
+            matches[os.path.normcase(str(entry.path))] = entry
+
+    try:
+        for child in SCRIPT_DIRECTORY.iterdir():
+            maybe_add(child, child.name, "script directory")
+            if len(matches) > 1:
+                break
+    except OSError:
+        pass
+
+    def walk(directory: Path, prefix: str, depth: int) -> None:
+        nonlocal nodes, shortcut_count
+        if depth > MAX_SOUND_SCAN_DEPTH or nodes >= max_nodes or len(matches) > 1:
+            return
+        try:
+            resolved = directory.expanduser().resolve(strict=True)
+            if not resolved.is_dir():
+                return
+            key = os.path.normcase(str(resolved))
+            if key in visited_dirs:
+                return
+            visited_dirs.add(key)
+            children = list(resolved.iterdir())
+        except (OSError, RuntimeError):
+            return
+
+        # Small files are considered first for consistency with the catalog.
+        def child_key(item: Path):
+            try:
+                usable = _usable_sound_file(item)
+                if usable is not None:
+                    return (0, usable.stat().st_size, item.name.casefold())
+            except OSError:
+                pass
+            return (1, 0, item.name.casefold())
+
+        for item in sorted(children, key=child_key):
+            nodes += 1
+            if nodes >= max_nodes or len(matches) > 1:
+                return
+            audio = _usable_sound_file(item)
+            if audio is not None:
+                maybe_add(audio, f"{prefix} » {item.name}" if prefix else item.name, "on-demand")
+                continue
+
+            if item.suffix.casefold() in {".lnk", ".url"}:
+                shortcut_count += 1
+                if shortcut_count > MAX_SOUND_SHORTCUTS:
+                    return
+                target = _resolve_sound_shortcut(item)
+                if target is None:
+                    continue
+                audio_target = _usable_sound_file(target)
+                if audio_target is not None:
+                    maybe_add(audio_target, item.stem, f"shortcut: {item.name}")
+                    continue
+                try:
+                    if target.expanduser().resolve(strict=True).is_dir():
+                        walk(target, item.stem, depth + 1)
+                except (OSError, RuntimeError):
+                    pass
+                continue
+
+            try:
+                if item.is_dir():
+                    next_prefix = f"{prefix}/{item.name}" if prefix else item.name
+                    walk(item, next_prefix, depth + 1)
+            except OSError:
+                pass
+
+    if len(matches) <= 1 and SOUND_SHORTCUTS_DIRECTORY.is_dir():
+        walk(SOUND_SHORTCUTS_DIRECTORY, "mp3shortcuts", 0)
+
+    return list(matches.values())
+
+
+def resolve_sound_file(name: str, folder: str = "") -> Path:
+    name = name.strip()
+    if not name:
+        raise ValueError("Sound name is empty.")
+
+    catalog = get_sound_catalog()
+    resolved_folder = _resolve_folder_selector(catalog, folder) if folder else ""
+    folder_folded = resolved_folder.casefold().strip()
+    scoped = [entry for entry in catalog if not folder_folded or entry.folder.casefold() == folder_folded]
+
+    exact = [entry for entry in scoped if entry.label.casefold() == name.casefold()]
+    if len(exact) == 1:
+        return exact[0].path
+
+    filename_matches = [entry for entry in scoped if entry.path.name.casefold() == name.casefold()]
+    stem_matches = [entry for entry in scoped if entry.path.stem.casefold() == name.casefold()]
+    combined = {os.path.normcase(str(entry.path)): entry for entry in (*exact, *filename_matches, *stem_matches)}
+    if len(combined) == 1:
+        return next(iter(combined.values())).path
+    if len(combined) > 1:
+        raise ValueError("Multiple sounds match that name; choose the folder and select one from autocomplete.")
+
+    # Do not wait for the entire library.  Search exact names immediately and
+    # publish the result into the live catalog if found.
+    on_demand = _find_sound_on_demand(name)
+    if folder_folded:
+        on_demand = [entry for entry in on_demand if entry.folder.casefold() == folder_folded or not entry.folder]
+    if len(on_demand) == 1:
+        return on_demand[0].path
+    if len(on_demand) > 1:
+        raise ValueError("Multiple sounds match that name; wait for the catalog or narrow it by folder.")
+
+    running, _, loaded = sound_scan_status()
+    suffix = f" The library is still scanning ({loaded} loaded)." if running else ""
+    raise ValueError(f"Sound not found: {name}.{suffix}")
+
+
+SOUND_AUTOCOMPLETE_PAGE = 25
+
+
+def _human_sound_size(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{size} B"
+
+
+def _parse_sound_range(value: str, total: int) -> tuple[int, int]:
+    if not value or value.casefold() in {"all", "any"}:
+        return 0, total
+    match = re.fullmatch(r"(\d+)\s*-\s*(\d+)", value.strip())
+    if not match:
+        return 0, total
+    start = max(0, int(match.group(1)) - 1)
+    end = min(total, int(match.group(2)))
+    if start >= end:
+        return 0, total
+    return start, end
+
+
+def _range_choices(names: list[str], noun: str) -> list[app_commands.Choice[str]]:
+    if not names:
+        return []
+    if len(names) <= SOUND_AUTOCOMPLETE_PAGE:
+        return [app_commands.Choice(name=f"All {noun} ({len(names)})", value="all")]
+    choices: list[app_commands.Choice[str]] = []
+    for start in range(0, len(names), SOUND_AUTOCOMPLETE_PAGE):
+        end = min(len(names), start + SOUND_AUTOCOMPLETE_PAGE)
+        first = names[start]
+        last = names[end - 1]
+        range_value = f"{start + 1}-{end}"
+        label = f"{noun.title()} {range_value} · {first[:25]} … {last[:25]}"
+        choices.append(app_commands.Choice(name=label[:100], value=range_value))
+        if len(choices) >= 25:
+            break
+    return choices
+
+
+SOUND_AUTOCOMPLETE_SECTION = SOUND_AUTOCOMPLETE_PAGE * SOUND_AUTOCOMPLETE_PAGE
+
+
+def _section_choices(names: list[str], noun: str) -> list[app_commands.Choice[str]]:
+    if not names:
+        return []
+    if len(names) <= SOUND_AUTOCOMPLETE_SECTION:
+        return [app_commands.Choice(name=f"All {noun} ({len(names)})", value="all")]
+    choices: list[app_commands.Choice[str]] = []
+    for start in range(0, len(names), SOUND_AUTOCOMPLETE_SECTION):
+        end = min(len(names), start + SOUND_AUTOCOMPLETE_SECTION)
+        first = names[start]
+        last = names[end - 1]
+        value = f"{start + 1}-{end}"
+        label = f"{noun.title()} section {value} · {first[:20]} … {last[:20]}"
+        choices.append(app_commands.Choice(name=label[:100], value=value))
+        if len(choices) >= 25:
+            break
+    return choices
+
+
+def _apply_section_and_group(items: list, section_value: str, group_value: str) -> list:
+    section_start, section_end = _parse_sound_range(section_value, len(items))
+    section_items = items[section_start:section_end]
+    group_start, group_end = _parse_sound_range(group_value, len(section_items))
+    return section_items[group_start:group_end]
+
+
+def _namespace_text(interaction: discord.Interaction, name: str) -> str:
+    try:
+        value = getattr(interaction.namespace, name, "")
+    except Exception:
+        return ""
+    return str(value or "").strip()
+
+
+def _folder_names(catalog: tuple[SoundEntry, ...]) -> list[str]:
+    return sorted({entry.folder for entry in catalog}, key=str.casefold)
+
+
+def _folder_choice_value(folder: str) -> str:
+    if len(folder) <= 100:
+        return folder
+    digest = hashlib.sha1(folder.encode("utf-8", "replace"), usedforsecurity=False).hexdigest()[:10]
+    return folder[:88].rstrip() + "#" + digest
+
+
+def _resolve_folder_selector(catalog: tuple[SoundEntry, ...], selector: str) -> str:
+    if not selector:
+        return ""
+    folded = selector.casefold()
+    for folder in _folder_names(catalog):
+        if folder.casefold() == folded or _folder_choice_value(folder).casefold() == folded:
+            return folder
+    return selector
+
+
+def _entries_for_folder(catalog: tuple[SoundEntry, ...], folder: str) -> list[SoundEntry]:
+    if not folder:
+        return list(catalog)
+    resolved = _resolve_folder_selector(catalog, folder)
+    return [entry for entry in catalog if entry.folder.casefold() == resolved.casefold()]
+
+
+_FFMPEG_CACHE: Optional[str] = None
+
+
+def get_ffmpeg_executable() -> str:
+    """Return a working FFmpeg executable.
+
+    Search order:
+    1. FFMPEG_PATH from .env/environment
+    2. ffmpeg/ffmpeg.exe beside the bot script
+    3. ffmpeg/bin/ffmpeg.exe beside the bot script
+    4. PATH
+    """
+    global _FFMPEG_CACHE
+
+    if _FFMPEG_CACHE:
+        return _FFMPEG_CACHE
+
+    candidates: list[str] = []
+
+    configured = os.getenv("FFMPEG_PATH", "").strip().strip('"')
+    if configured:
+        candidates.append(configured)
+
+    for local in (
+        SCRIPT_DIRECTORY / "ffmpeg.exe",
+        SCRIPT_DIRECTORY / "ffmpeg",
+        SCRIPT_DIRECTORY / "ffmpeg" / "bin" / "ffmpeg.exe",
+        SCRIPT_DIRECTORY / "ffmpeg" / "bin" / "ffmpeg",
+    ):
+        candidates.append(str(local))
+
+    system_ffmpeg = shutil.which("ffmpeg")
+    if system_ffmpeg:
+        candidates.append(system_ffmpeg)
+
+    seen: set[str] = set()
+    failures: list[str] = []
+
+    for candidate in candidates:
+        candidate = os.path.abspath(os.path.expanduser(candidate))
+        key = os.path.normcase(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        if not os.path.isfile(candidate):
+            continue
+
+        try:
+            probe = subprocess.run(
+                [candidate, "-version"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+                creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            failures.append(f"{candidate}: {type(exc).__name__}")
+            continue
+
+        if probe.returncode == 0:
+            _FFMPEG_CACHE = candidate
+            return candidate
+
+        failures.append(f"{candidate}: exit code {probe.returncode}")
+
+    extra = f" Tested: {'; '.join(failures)}" if failures else ""
+    raise ValueError(
+        "FFmpeg was not found or could not be started. Install FFmpeg, add it to PATH, "
+        "put ffmpeg.exe beside the bot script, or set FFMPEG_PATH in .env." + extra
+    )
+
+
+def get_voice_lock(guild_id: int) -> asyncio.Lock:
+    lock = VOICE_LOCKS.get(guild_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        VOICE_LOCKS[guild_id] = lock
+    return lock
+
+
+def require_voice_control(interaction: discord.Interaction, voice) -> None:
+    if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+        raise ValueError("Sound commands only work in servers.")
+    # Members with Move Members can administer the bot from another channel.
+    if getattr(interaction.permissions, "move_members", False) or getattr(interaction.permissions, "administrator", False):
+        return
+    state = interaction.user.voice
+    if state is None or state.channel is None:
+        raise ValueError("Join the bot's voice channel first.")
+    if voice.channel is None or state.channel.id != voice.channel.id:
+        raise ValueError("You must be in the same voice channel as the bot to control it.")
+
+
+def get_member_voice_channel(interaction: discord.Interaction):
+    if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+        raise ValueError("Sound commands only work in servers.")
+    if interaction.user.voice is None or interaction.user.voice.channel is None:
+        raise ValueError("Join a voice channel first.")
+    return interaction.user.voice.channel
+
+
+def check_voice_permissions(interaction: discord.Interaction, channel) -> None:
+    guild = interaction.guild
+    if guild is None or guild.me is None: raise ValueError("Could not determine bot permissions.")
+    permissions = channel.permissions_for(guild.me)
+    if not permissions.connect: raise ValueError("The bot cannot connect to that voice channel.")
+    if not permissions.speak: raise ValueError("The bot cannot speak in that voice channel.")
+
+
+class VoiceConnectionTimeout(ValueError):
+    pass
+
+
+async def _cleanup_voice_after_failure(guild: discord.Guild) -> None:
+    voice = guild.voice_client
+    if voice is None:
+        return
+    try:
+        await voice.disconnect(force=True)
+    except Exception:
+        logger.debug("Voice cleanup after failed connection raised an exception", exc_info=True)
+
+
+async def _connect_voice_with_retries(channel, guild: discord.Guild):
+    last_error: Exception | None = None
+
+    for attempt in range(1, VOICE_CONNECT_RETRIES + 1):
+        try:
+            logger.info(
+                "Voice connection attempt %s/%s to guild=%s channel=%s timeout=%ss",
+                attempt, VOICE_CONNECT_RETRIES, guild.id, channel.id, VOICE_CONNECT_TIMEOUT,
+            )
+            voice = await channel.connect(
+                timeout=float(VOICE_CONNECT_TIMEOUT),
+                reconnect=True,
+                self_deaf=True,
+            )
+            LAST_VOICE_ERRORS.pop(guild.id, None)
+            logger.info("Voice connection established for guild=%s channel=%s", guild.id, channel.id)
+            return voice
+
+        except asyncio.TimeoutError as exc:
+            last_error = exc
+            message = (
+                f"Discord voice connection timed out after {VOICE_CONNECT_TIMEOUT}s "
+                f"(attempt {attempt}/{VOICE_CONNECT_RETRIES}). The Discord gateway handshake "
+                "succeeded, but the media connection did not finish. This is usually a "
+                "UDP/firewall/VPN/NAT problem, not an audio-file or FFmpeg problem."
+            )
+            LAST_VOICE_ERRORS[guild.id] = message
+            logger.warning(message)
+            await _cleanup_voice_after_failure(guild)
+
+        except Exception as exc:
+            last_error = exc
+            message = f"{type(exc).__name__}: {exc}"
+            LAST_VOICE_ERRORS[guild.id] = message
+            logger.exception("Discord voice connection failed for guild=%s channel=%s", guild.id, channel.id)
+            await _cleanup_voice_after_failure(guild)
+            # Non-timeout failures usually will not improve by retrying many times.
+            if not isinstance(exc, discord.HTTPException):
+                break
+
+        if attempt < VOICE_CONNECT_RETRIES:
+            await asyncio.sleep(min(1.5 * attempt, 4.0))
+
+    if isinstance(last_error, asyncio.TimeoutError):
+        raise VoiceConnectionTimeout(
+            "Voice connection timed out before playback started. Discord voice uses UDP; "
+            "allow Python through Windows Firewall and temporarily disable any VPN/proxy "
+            "that blocks UDP, then try again. Run /sound diagnose for details."
+        ) from last_error
+
+    if last_error is not None:
+        raise ValueError(f"Voice connection failed: {type(last_error).__name__}: {last_error}") from last_error
+
+    raise ValueError("Voice connection failed for an unknown reason.")
+
+
+async def get_or_connect_voice(interaction: discord.Interaction):
+    channel = get_member_voice_channel(interaction)
+    check_voice_permissions(interaction, channel)
+    guild = interaction.guild
+    assert guild is not None
+
+    voice = guild.voice_client
+
+    if voice is None:
+        return await _connect_voice_with_retries(channel, guild)
+
+    if not voice.is_connected():
+        await _cleanup_voice_after_failure(guild)
+        return await _connect_voice_with_retries(channel, guild)
+
+    if voice.channel.id != channel.id:
+        if not (
+            getattr(interaction.permissions, "move_members", False)
+            or getattr(interaction.permissions, "administrator", False)
+        ):
+            raise ValueError(
+                "The bot is already in another voice channel. You need Move Members to move it."
+            )
+        try:
+            await voice.move_to(channel, timeout=float(VOICE_CONNECT_TIMEOUT))
+        except asyncio.TimeoutError as exc:
+            LAST_VOICE_ERRORS[guild.id] = "Timed out while moving between voice channels."
+            raise VoiceConnectionTimeout(
+                "Timed out while moving the bot between voice channels. Check the network/firewall and try again."
+            ) from exc
+
+    return voice
+
+
+async def sound_folder_section_autocomplete(interaction: discord.Interaction, current: str):
+    start_sound_scan()
+    folders = _folder_names(get_sound_catalog())
+    choices = _section_choices(folders, "folders")
+    folded = current.casefold().strip()
+    if folded:
+        choices = [choice for choice in choices if folded in choice.name.casefold() or folded in str(choice.value).casefold()]
+    return choices[:25]
+
+
+async def sound_folder_group_autocomplete(interaction: discord.Interaction, current: str):
+    start_sound_scan()
+    folders = _folder_names(get_sound_catalog())
+    section = _namespace_text(interaction, "folder_section")
+    section_start, section_end = _parse_sound_range(section, len(folders))
+    section_folders = folders[section_start:section_end]
+    choices = _range_choices(section_folders, "folders")
+    folded = current.casefold().strip()
+    if folded:
+        choices = [choice for choice in choices if folded in choice.name.casefold() or folded in str(choice.value).casefold()]
+    return choices[:25]
+
+
+async def sound_folder_autocomplete(interaction: discord.Interaction, current: str):
+    start_sound_scan()
+    folders = _folder_names(get_sound_catalog())
+    section = _namespace_text(interaction, "folder_section")
+    group = _namespace_text(interaction, "folder_group")
+    candidates = _apply_section_and_group(folders, section, group)
+    folded = current.casefold().strip()
+    if folded:
+        # Typed search is allowed to reach every currently loaded folder.
+        candidates = [folder for folder in folders if folded in folder.casefold()]
+    return [
+        app_commands.Choice(name=folder[:100], value=_folder_choice_value(folder))
+        for folder in candidates[:25]
+    ]
+
+
+async def sound_section_autocomplete(interaction: discord.Interaction, current: str):
+    start_sound_scan()
+    catalog = get_sound_catalog()
+    folder = _namespace_text(interaction, "folder")
+    entries = _entries_for_folder(catalog, folder)
+    alphabetical = sorted(entries, key=lambda entry: (entry.path.name.casefold(), entry.label.casefold()))
+    names = [entry.path.name for entry in alphabetical]
+    choices = _section_choices(names, "sounds")
+    folded = current.casefold().strip()
+    if folded:
+        choices = [choice for choice in choices if folded in choice.name.casefold() or folded in str(choice.value).casefold()]
+    return choices[:25]
+
+
+async def sound_group_autocomplete(interaction: discord.Interaction, current: str):
+    start_sound_scan()
+    catalog = get_sound_catalog()
+    folder = _namespace_text(interaction, "folder")
+    entries = _entries_for_folder(catalog, folder)
+    alphabetical = sorted(entries, key=lambda entry: (entry.path.name.casefold(), entry.label.casefold()))
+    sound_section = _namespace_text(interaction, "sound_section")
+    section_start, section_end = _parse_sound_range(sound_section, len(alphabetical))
+    section_entries = alphabetical[section_start:section_end]
+    names = [entry.path.name for entry in section_entries]
+    choices = _range_choices(names, "sounds")
+    folded = current.casefold().strip()
+    if folded:
+        choices = [choice for choice in choices if folded in choice.name.casefold() or folded in str(choice.value).casefold()]
+    return choices[:25]
+
+
+async def sound_name_autocomplete(interaction: discord.Interaction, current: str):
+    # Never wait for a full scan. The choices grow while the background thread
+    # indexes the library, and are always displayed smallest-file-first.
+    start_sound_scan()
+    catalog = get_sound_catalog()
+    folder = _namespace_text(interaction, "folder")
+    sound_section = _namespace_text(interaction, "sound_section")
+    sound_group = _namespace_text(interaction, "sound_group")
+    entries = _entries_for_folder(catalog, folder)
+
+    # Sections/groups are defined alphabetically. Within the selected group the
+    # actual choices are ordered from smallest file to largest file.
+    alphabetical = sorted(entries, key=lambda entry: (entry.path.name.casefold(), entry.label.casefold()))
+    entries = _apply_section_and_group(alphabetical, sound_section, sound_group)
+
+    folded = current.casefold().strip()
+    if folded:
+        # A typed search reaches every currently loaded item in the chosen
+        # folder, regardless of the browsing section/group.
+        base = _entries_for_folder(catalog, folder)
+        entries = [
+            entry for entry in base
+            if folded in f"{entry.label} {entry.path.name} {entry.path.stem}".casefold()
+        ]
+
+    entries = sorted(entries, key=_sound_sort_key)
+    results: list[app_commands.Choice[str]] = []
+    for entry in entries[:25]:
+        size = _human_sound_size(entry.size_bytes)
+        choice_name = f"{entry.path.name} · {size}"
+        if entry.folder not in {"(root)", "(script)"}:
+            choice_name = f"{entry.folder} » {choice_name}"
+        results.append(
+            app_commands.Choice(
+                name=choice_name[:100],
+                value=entry.label[:100],
+            )
+        )
+    return results
+
+
+
+# ---------------------------------------------------------------------------
+# Hierarchical sound navigator
+#
+# Discord autocomplete can return at most 25 choices at once.  Rather than
+# hiding everything after the first 25 results, /sound play exposes a chain of
+# optional folder slots.  Each slot either chooses the next real folder or an
+# alphabetical range.  Ranges can be narrowed repeatedly, so even very large
+# libraries remain reachable.  A special "Sounds in this folder" selector
+# switches the remaining folder slots to sound-range paging.
+# ---------------------------------------------------------------------------
+SOUND_NAV_FOLDER_SLOTS = 12
+_SOUND_FOLDER_TOKEN_PREFIX = "D:"
+_SOUND_FOLDER_RANGE_PREFIX = "R:"
+_SOUND_BROWSE_TOKEN = "Q:SOUNDS"
+_SOUND_RANGE_PREFIX = "S:"
+_SOUND_ENTRY_TOKEN_PREFIX = "E:"
+
+
+def _sound_normalized_folder(folder: str) -> str:
+    value = str(folder or "").replace("\\", "/").strip("/")
+    return value
+
+
+def _sound_folder_segments_from_entry(entry: SoundEntry) -> tuple[str, ...]:
+    folder = _sound_normalized_folder(entry.folder)
+    if not folder or folder == "(root)":
+        return ()
+    return tuple(part for part in folder.split("/") if part)
+
+
+def _sound_display_folder_segment(segment: str) -> str:
+    if segment == "(script)":
+        return "Script directory"
+    return segment
+
+
+def _sound_folder_token(segment: str) -> str:
+    digest = hashlib.sha256(segment.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    return _SOUND_FOLDER_TOKEN_PREFIX + digest
+
+
+def _sound_entry_token(entry: SoundEntry) -> str:
+    identity = (
+        os.path.normcase(str(entry.path))
+        + "\0"
+        + entry.label
+        + "\0"
+        + entry.folder
+    )
+    digest = hashlib.sha256(identity.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    return _SOUND_ENTRY_TOKEN_PREFIX + digest
+
+
+def _sound_nav_children(catalog: tuple[SoundEntry, ...], prefix: tuple[str, ...]) -> list[str]:
+    children: set[str] = set()
+    depth = len(prefix)
+    for entry in catalog:
+        parts = _sound_folder_segments_from_entry(entry)
+        if len(parts) <= depth or parts[:depth] != prefix:
+            continue
+        children.add(parts[depth])
+    return sorted(children, key=lambda value: (_sound_display_folder_segment(value).casefold(), value.casefold()))
+
+
+def _sound_nav_direct_entries(catalog: tuple[SoundEntry, ...], prefix: tuple[str, ...]) -> list[SoundEntry]:
+    return [entry for entry in catalog if _sound_folder_segments_from_entry(entry) == prefix]
+
+
+def _sound_parse_range_token(value: str, prefix: str) -> Optional[tuple[int, int]]:
+    if not value.startswith(prefix):
+        return None
+    try:
+        body = value[len(prefix):]
+        start_text, end_text = body.split(":", 1)
+        start = int(start_text)
+        end = int(end_text)
+    except (TypeError, ValueError):
+        return None
+    if start < 0 or end <= start:
+        return None
+    return start, end
+
+
+def _sound_nav_range_choices(
+    names: list[str],
+    *,
+    start: int,
+    end: int,
+    token_prefix: str,
+    noun: str,
+    max_choices: int = 25,
+) -> list[app_commands.Choice[str]]:
+    start = max(0, min(start, len(names)))
+    end = max(start, min(end, len(names)))
+    span = end - start
+    if span <= 0:
+        return []
+
+    # Prefer 25-item pages because that yields intuitive ranges such as
+    # 76-100.  If that would itself create more than 25 choices, make a wider
+    # first-stage range; choosing it exposes another narrowing level.
+    chunk = 25
+    page_count = (span + chunk - 1) // chunk
+    if page_count > max_choices:
+        chunk = (span + max_choices - 1) // max_choices
+        # Round upward to a multiple of 25 so subsequent ranges remain clean.
+        chunk = max(25, ((chunk + 24) // 25) * 25)
+
+    choices: list[app_commands.Choice[str]] = []
+    cursor = start
+    while cursor < end and len(choices) < max_choices:
+        next_cursor = min(end, cursor + chunk)
+        first = names[cursor]
+        last = names[next_cursor - 1]
+        numeric = f"{cursor + 1}-{next_cursor}"
+        label = f"{noun} {numeric} · {first[:24]} … {last[:24]}"
+        choices.append(
+            app_commands.Choice(
+                name=label[:100],
+                value=f"{token_prefix}{cursor}:{next_cursor}",
+            )
+        )
+        cursor = next_cursor
+    return choices
+
+
+def _sound_nav_previous_values(interaction: discord.Interaction, before_slot: int) -> list[str]:
+    return [
+        _namespace_text(interaction, f"folder{index}")
+        for index in range(1, before_slot)
+        if _namespace_text(interaction, f"folder{index}")
+    ]
+
+
+def _sound_nav_all_values(interaction: discord.Interaction) -> list[str]:
+    return [
+        _namespace_text(interaction, f"folder{index}")
+        for index in range(1, SOUND_NAV_FOLDER_SLOTS + 1)
+        if _namespace_text(interaction, f"folder{index}")
+    ]
+
+
+def _sound_nav_state(
+    catalog: tuple[SoundEntry, ...],
+    selections: list[str],
+) -> tuple[tuple[str, ...], Optional[tuple[int, int]], bool, Optional[tuple[int, int]], bool]:
+    """Return (folder_prefix, folder_scope, sound_mode, sound_scope, valid)."""
+    prefix: tuple[str, ...] = ()
+    folder_scope: Optional[tuple[int, int]] = None
+    sound_mode = False
+    sound_scope: Optional[tuple[int, int]] = None
+
+    for raw_value in selections:
+        value = str(raw_value or "").strip()
+        if not value:
+            continue
+
+        if value == _SOUND_BROWSE_TOKEN:
+            if sound_mode:
+                return prefix, folder_scope, sound_mode, sound_scope, False
+            sound_mode = True
+            entries = sorted(
+                _sound_nav_direct_entries(catalog, prefix),
+                key=lambda entry: (entry.path.name.casefold(), entry.label.casefold()),
+            )
+            sound_scope = (0, len(entries))
+            folder_scope = None
+            continue
+
+        sound_range = _sound_parse_range_token(value, _SOUND_RANGE_PREFIX)
+        if sound_range is not None:
+            entries = sorted(
+                _sound_nav_direct_entries(catalog, prefix),
+                key=lambda entry: (entry.path.name.casefold(), entry.label.casefold()),
+            )
+            # A sound range can be selected directly from a folder slot.  This
+            # keeps the visible command path compact, e.g. folder3 -> Sounds
+            # 76-100 -> music89, without requiring an intermediate selector.
+            if not sound_mode:
+                sound_mode = True
+                sound_scope = (0, len(entries))
+                folder_scope = None
+            start, end = sound_range
+            if start < 0 or end > len(entries) or start >= end:
+                return prefix, folder_scope, sound_mode, sound_scope, False
+            if sound_scope is not None:
+                outer_start, outer_end = sound_scope
+                if start < outer_start or end > outer_end:
+                    return prefix, folder_scope, sound_mode, sound_scope, False
+            sound_scope = (start, end)
+            continue
+
+        folder_range = _sound_parse_range_token(value, _SOUND_FOLDER_RANGE_PREFIX)
+        if folder_range is not None:
+            if sound_mode:
+                return prefix, folder_scope, sound_mode, sound_scope, False
+            children = _sound_nav_children(catalog, prefix)
+            start, end = folder_range
+            if start < 0 or end > len(children) or start >= end:
+                return prefix, folder_scope, sound_mode, sound_scope, False
+            if folder_scope is not None:
+                outer_start, outer_end = folder_scope
+                if start < outer_start or end > outer_end:
+                    return prefix, folder_scope, sound_mode, sound_scope, False
+            folder_scope = (start, end)
+            continue
+
+        if sound_mode:
+            return prefix, folder_scope, sound_mode, sound_scope, False
+
+        children = _sound_nav_children(catalog, prefix)
+        candidate_children = children
+        if folder_scope is not None:
+            start, end = folder_scope
+            candidate_children = children[start:end]
+
+        selected: Optional[str] = None
+        if value.startswith(_SOUND_FOLDER_TOKEN_PREFIX):
+            matches = [child for child in candidate_children if _sound_folder_token(child) == value]
+            if len(matches) == 1:
+                selected = matches[0]
+        else:
+            # Backward/manual compatibility: allow an exact raw/display name.
+            folded = value.casefold()
+            matches = [
+                child for child in candidate_children
+                if child.casefold() == folded or _sound_display_folder_segment(child).casefold() == folded
+            ]
+            if len(matches) == 1:
+                selected = matches[0]
+
+        if selected is None:
+            return prefix, folder_scope, sound_mode, sound_scope, False
+
+        prefix = (*prefix, selected)
+        folder_scope = None
+
+    return prefix, folder_scope, sound_mode, sound_scope, True
+
+
+async def _sound_folder_slot_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+    slot: int,
+):
+    start_sound_scan()
+    catalog = get_sound_catalog()
+    selections = _sound_nav_previous_values(interaction, slot)
+    prefix, folder_scope, sound_mode, sound_scope, valid = _sound_nav_state(catalog, selections)
+    if not valid:
+        return []
+
+    folded = current.casefold().strip()
+
+    if sound_mode:
+        entries = sorted(
+            _sound_nav_direct_entries(catalog, prefix),
+            key=lambda entry: (entry.path.name.casefold(), entry.label.casefold()),
+        )
+        if not entries:
+            return []
+        scope_start, scope_end = sound_scope or (0, len(entries))
+        scope_start = max(0, min(scope_start, len(entries)))
+        scope_end = max(scope_start, min(scope_end, len(entries)))
+        if scope_end - scope_start <= 25:
+            # The final sound field can now expose every item.
+            return []
+        names = [entry.path.name for entry in entries]
+        choices = _sound_nav_range_choices(
+            names,
+            start=scope_start,
+            end=scope_end,
+            token_prefix=_SOUND_RANGE_PREFIX,
+            noun="Sounds",
+        )
+        if folded:
+            choices = [
+                choice for choice in choices
+                if folded in choice.name.casefold() or folded in str(choice.value).casefold()
+            ]
+        return choices[:25]
+
+    children = _sound_nav_children(catalog, prefix)
+    direct_entries = _sound_nav_direct_entries(catalog, prefix)
+    scope_start, scope_end = folder_scope or (0, len(children))
+    scope_start = max(0, min(scope_start, len(children)))
+    scope_end = max(scope_start, min(scope_end, len(children)))
+    scoped_children = children[scope_start:scope_end]
+
+    # Typed folder searches directly expose matching children in the currently
+    # selected range, while an empty field always provides deterministic
+    # pagination so nothing is permanently hidden by the 25-choice ceiling.
+    if folded:
+        matching = [
+            child for child in scoped_children
+            if folded in child.casefold() or folded in _sound_display_folder_segment(child).casefold()
+        ]
+        results = [
+            app_commands.Choice(
+                name=_sound_display_folder_segment(child)[:100],
+                value=_sound_folder_token(child),
+            )
+            for child in matching[:24]
+        ]
+        if direct_entries and ("sound" in folded or "music" in folded):
+            results.insert(
+                0,
+                app_commands.Choice(
+                    name=f"Sounds in this folder ({len(direct_entries)}) →"[:100],
+                    value=_SOUND_BROWSE_TOKEN,
+                ),
+            )
+        return results[:25]
+
+    # If this folder contains more than 25 direct sounds, reserve at least one
+    # choice for sound-range navigation.  A single reserved choice can cover a
+    # very large range and be narrowed again in the next folder field.
+    needs_sound_ranges = len(direct_entries) > 25
+    reserve_for_sounds = 1 if needs_sound_ranges else 0
+    max_folder_choices = 25 - reserve_for_sounds
+    results: list[app_commands.Choice[str]] = []
+
+    if len(scoped_children) <= max_folder_choices:
+        results.extend(
+            app_commands.Choice(
+                name=_sound_display_folder_segment(child)[:100],
+                value=_sound_folder_token(child),
+            )
+            for child in scoped_children
+        )
+    elif scoped_children:
+        display_names = [_sound_display_folder_segment(child) for child in children]
+        results.extend(
+            _sound_nav_range_choices(
+                display_names,
+                start=scope_start,
+                end=scope_end,
+                token_prefix=_SOUND_FOLDER_RANGE_PREFIX,
+                noun="Folders",
+                max_choices=max_folder_choices,
+            )
+        )
+
+    if needs_sound_ranges:
+        alphabetical_sounds = sorted(
+            direct_entries,
+            key=lambda entry: (entry.path.name.casefold(), entry.label.casefold()),
+        )
+        sound_names = [entry.path.name for entry in alphabetical_sounds]
+        remaining = max(1, 25 - len(results))
+        results.extend(
+            _sound_nav_range_choices(
+                sound_names,
+                start=0,
+                end=len(sound_names),
+                token_prefix=_SOUND_RANGE_PREFIX,
+                noun="Sounds",
+                max_choices=remaining,
+            )
+        )
+
+    # With 25 or fewer direct sounds no range is necessary: the final `sound`
+    # option can expose all of them immediately.
+    return results[:25]
+
+
+async def sound_folder1_autocomplete(interaction: discord.Interaction, current: str):
+    return await _sound_folder_slot_autocomplete(interaction, current, 1)
+
+
+async def sound_folder2_autocomplete(interaction: discord.Interaction, current: str):
+    return await _sound_folder_slot_autocomplete(interaction, current, 2)
+
+
+async def sound_folder3_autocomplete(interaction: discord.Interaction, current: str):
+    return await _sound_folder_slot_autocomplete(interaction, current, 3)
+
+
+async def sound_folder4_autocomplete(interaction: discord.Interaction, current: str):
+    return await _sound_folder_slot_autocomplete(interaction, current, 4)
+
+
+async def sound_folder5_autocomplete(interaction: discord.Interaction, current: str):
+    return await _sound_folder_slot_autocomplete(interaction, current, 5)
+
+
+async def sound_folder6_autocomplete(interaction: discord.Interaction, current: str):
+    return await _sound_folder_slot_autocomplete(interaction, current, 6)
+
+
+async def sound_folder7_autocomplete(interaction: discord.Interaction, current: str):
+    return await _sound_folder_slot_autocomplete(interaction, current, 7)
+
+
+async def sound_folder8_autocomplete(interaction: discord.Interaction, current: str):
+    return await _sound_folder_slot_autocomplete(interaction, current, 8)
+
+
+async def sound_folder9_autocomplete(interaction: discord.Interaction, current: str):
+    return await _sound_folder_slot_autocomplete(interaction, current, 9)
+
+
+async def sound_folder10_autocomplete(interaction: discord.Interaction, current: str):
+    return await _sound_folder_slot_autocomplete(interaction, current, 10)
+
+
+async def sound_folder11_autocomplete(interaction: discord.Interaction, current: str):
+    return await _sound_folder_slot_autocomplete(interaction, current, 11)
+
+
+async def sound_folder12_autocomplete(interaction: discord.Interaction, current: str):
+    return await _sound_folder_slot_autocomplete(interaction, current, 12)
+
+
+async def sound_hierarchical_name_autocomplete(interaction: discord.Interaction, current: str):
+    # Choices are produced from whatever portion of the catalog has already
+    # loaded.  Typed filenames still search every currently indexed sound in
+    # the selected folder, and playback retains the existing on-demand fallback
+    # for files that the background scanner has not reached yet.
+    start_sound_scan()
+    catalog = get_sound_catalog()
+    selections = _sound_nav_all_values(interaction)
+    prefix, _, sound_mode, sound_scope, valid = _sound_nav_state(catalog, selections)
+    if not valid:
+        return []
+
+    entries = sorted(
+        _sound_nav_direct_entries(catalog, prefix),
+        key=lambda entry: (entry.path.name.casefold(), entry.label.casefold()),
+    )
+    folded = current.casefold().strip()
+
+    if folded:
+        entries = [
+            entry for entry in entries
+            if folded in f"{entry.path.name} {entry.path.stem} {entry.label}".casefold()
+        ]
+    elif sound_mode and sound_scope is not None:
+        start, end = sound_scope
+        entries = entries[start:end]
+    elif len(entries) > 25:
+        # All items remain browsable through the "Sounds in this folder" range
+        # selector.  Showing the first 25 here also keeps quick use convenient.
+        entries = entries[:25]
+
+    # Preserve the previous requested ordering inside the selected alphabetical
+    # partition: smaller audio files appear before larger ones.
+    entries = sorted(entries, key=_sound_sort_key)
+    results: list[app_commands.Choice[str]] = []
+    for entry in entries[:25]:
+        results.append(
+            app_commands.Choice(
+                name=f"{entry.path.name} · {_human_sound_size(entry.size_bytes)}"[:100],
+                value=_sound_entry_token(entry),
+            )
+        )
+    return results
+
+
+def _sound_selected_folder_and_entry(
+    sound: str,
+    folder_values: list[str],
+) -> tuple[str, Optional[SoundEntry]]:
+    catalog = get_sound_catalog()
+    prefix, _, _, _, valid = _sound_nav_state(catalog, folder_values)
+    if not valid:
+        raise ValueError("The selected sound-folder path is no longer valid. Re-select the folder choices.")
+
+    folder = "/".join(prefix)
+    value = sound.strip()
+    if value.startswith(_SOUND_ENTRY_TOKEN_PREFIX):
+        direct = _sound_nav_direct_entries(catalog, prefix)
+        matches = [entry for entry in direct if _sound_entry_token(entry) == value]
+        if len(matches) == 1:
+            return folder, matches[0]
+        raise ValueError("That sound selection is no longer available. Re-open the autocomplete list.")
+    return folder, None
+
+@sound_group.command(name="join", description="Join your current voice channel.")
+async def sound_join(interaction: discord.Interaction):
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    try:
+        voice = await get_or_connect_voice(interaction)
+    except Exception as exc:
+        logger.error("/sound join failed: %s: %s", type(exc).__name__, exc)
+        await routed_send(interaction, f"Could not join: {type(exc).__name__}: {exc}", ephemeral=True)
+        return
+    await routed_send(interaction, f"Connected to **{voice.channel.name}**.", ephemeral=True)
+
+
+@sound_group.command(name="list", description="List discovered sounds from smallest file to largest.")
+@app_commands.autocomplete(folder=sound_folder_autocomplete)
+async def sound_list(interaction: discord.Interaction, folder: str = ""):
+    if interaction.guild is None:
+        await routed_send(interaction, "Sound commands only work in servers.", ephemeral=True)
+        return
+
+    # Start/continue the scan but never wait for the full library.
+    start_sound_scan()
+    await asyncio.sleep(0.05)
+    catalog = get_sound_catalog()
+    entries = _entries_for_folder(catalog, folder)
+    entries = sorted(entries, key=_sound_sort_key)
+    running, complete, loaded = sound_scan_status()
+
+    if not entries:
+        text = "No matching sound files have been loaded yet."
+        if running:
+            text += f" The library is still scanning ({loaded} loaded so far). Run `/sound list` again shortly."
+    else:
+        header = [
+            f"Loaded sounds: {len(entries)}" + (f" in {folder}" if folder else ""),
+            "Order: smallest file -> largest file",
+        ]
+        if running:
+            header.append(f"Library scan: still running ({loaded} total loaded so far)")
+        elif complete:
+            header.append(f"Library scan: complete ({loaded} total)")
+        lines = [
+            f"{index:04d}. {_human_sound_size(entry.size_bytes):>9}  {entry.label}"
+            for index, entry in enumerate(entries, start=1)
+        ]
+        text = "\n".join(header) + "\n\n" + "\n".join(lines)
+
+    await send_text_result(interaction, text, filename="sounds.txt")
+
+
+@sound_group.command(name="refresh", description="Start a fresh background scan of the sound library.")
+async def sound_refresh(interaction: discord.Interaction):
+    if interaction.guild is None:
+        await routed_send(interaction, "Sound commands only work in servers.", ephemeral=True)
+        return
+    started = start_sound_scan(force=True)
+    await asyncio.sleep(0.05)
+    running, complete, loaded = sound_scan_status()
+    await routed_send(
+        interaction,
+        (
+            f"Sound-library refresh {'started' if started else 'is already running'}. "
+            f"**{loaded}** entries are currently available. "
+            "You can use `/sound play` immediately while the rest continues loading."
+        ),
+        ephemeral=True,
+    )
+
+
+@sound_group.command(name="diagnose", description="Check voice/audio dependencies and local sound files.")
+async def sound_diagnose(interaction: discord.Interaction):
+    if interaction.guild is None:
+        await routed_send(interaction, "Sound commands only work in servers.", ephemeral=True)
+        return
+
+    lines: list[str] = []
+    lines.append(f"discord.py: {getattr(discord, '__version__', 'unknown')}")
+    lines.append(f"Python: {platform.python_version()}")
+    lines.append(f"PyNaCl: {'OK' if PYNACL_AVAILABLE else 'MISSING'}")
+    lines.append(f"davey: {'OK' if DAVEY_AVAILABLE else 'MISSING'}")
+    lines.append(f"Voice timeout: {VOICE_CONNECT_TIMEOUT}s")
+    lines.append(f"Voice retries: {VOICE_CONNECT_RETRIES}")
+
+    try:
+        opus_loaded = bool(discord.opus.is_loaded())
+    except Exception:
+        opus_loaded = False
+    lines.append(
+        f"discord.py Opus encoder: {'loaded' if opus_loaded else 'not loaded (OK for FFmpegOpusAudio)'}"
+    )
+
+    try:
+        ffmpeg = get_ffmpeg_executable()
+        lines.append(f"FFmpeg: OK ({ffmpeg})")
+    except Exception as exc:
+        lines.append(f"FFmpeg: ERROR ({exc})")
+
+    start_sound_scan()
+    catalog = get_sound_catalog()
+    scan_running, scan_complete, loaded_count = sound_scan_status()
+    lines.append(f"Sound catalog entries currently loaded: {len(catalog)}")
+    lines.append(f"Sound scan: {'running' if scan_running else 'complete' if scan_complete else 'not started'}")
+    lines.append("Catalog order: smallest file -> largest file")
+    lines.append(f"mp3shortcuts: {'present' if SOUND_SHORTCUTS_DIRECTORY.is_dir() else 'not present'}")
+    if catalog:
+        preview = ", ".join(f"{entry.path.name} ({_human_sound_size(entry.size_bytes)})" for entry in catalog[:8])
+        if len(catalog) > 8:
+            preview += ", ..."
+        lines.append(f"Smallest loaded: {preview}")
+    else:
+        lines.append("Detected: none yet")
+    if _SOUND_SCAN_WARNINGS:
+        lines.append(f"Shortcut/scan warnings: {len(_SOUND_SCAN_WARNINGS)}")
+        for warning in _SOUND_SCAN_WARNINGS[:5]:
+            lines.append(f"- {warning}")
+
+    voice = interaction.guild.voice_client
+    if voice is None:
+        lines.append("Voice client: not connected")
+    else:
+        lines.append(f"Voice client: {'connected' if voice.is_connected() else 'disconnected'}")
+        lines.append(f"Voice channel: {getattr(voice.channel, 'name', 'unknown')}")
+        lines.append(f"Playing: {voice.is_playing()}")
+        lines.append(f"Paused: {voice.is_paused()}")
+        try:
+            lines.append(f"Voice WS latency: {voice.latency * 1000:.1f} ms")
+        except Exception:
+            pass
+
+    if interaction.guild.me is not None and isinstance(interaction.user, discord.Member):
+        state = interaction.user.voice
+        if state is not None and state.channel is not None:
+            perms = state.channel.permissions_for(interaction.guild.me)
+            lines.append(f"Connect permission: {perms.connect}")
+            lines.append(f"Speak permission: {perms.speak}")
+            lines.append(f"Channel user limit: {getattr(state.channel, 'user_limit', 0)}")
+
+    last_error = LAST_VOICE_ERRORS.get(interaction.guild.id)
+    if last_error:
+        lines.append(f"Last voice error: {last_error}")
+        lines.append("Network hint: allow python.exe through Windows Firewall; test without VPN/proxy.")
+    else:
+        lines.append("Last voice error: none recorded since startup")
+
+    lines.append(
+        "Network note: voice 1006 plus WinError 64 at the same time indicates a transient local/network disconnect, not an FFmpeg failure."
+    )
+
+    await routed_send(
+        interaction,
+        "```text\n" + "\n".join(lines) + "\n```",
+        ephemeral=True,
+    )
+
+
+def _read_ffmpeg_log(handle, *, limit: int = 6000) -> str:
+    if handle is None:
+        return ""
+    try:
+        handle.flush()
+        handle.seek(0)
+        raw = handle.read(limit + 1)
+        if isinstance(raw, str):
+            text = raw
+        else:
+            text = bytes(raw).decode("utf-8", errors="replace")
+        if len(text) > limit:
+            text = text[:limit] + "\n...[truncated]"
+        return text.strip()
+    except Exception:
+        return ""
+
+
+@sound_group.command(name="play", description="Browse the complete sound library by folder and play one sound.")
+@app_commands.describe(
+    folder1="Top-level folder or alphabetical range",
+    folder2="Next subfolder/range",
+    folder3="Next subfolder/range",
+    folder4="Next subfolder/range",
+    folder5="Next subfolder/range",
+    folder6="Next subfolder/range",
+    folder7="Next subfolder/range",
+    folder8="Next subfolder/range",
+    folder9="Additional range/folder when needed",
+    folder10="Additional range/folder when needed",
+    folder11="Additional range/folder when needed",
+    folder12="Additional range/folder when needed",
+    sound="Final audio file; exact filenames can also be typed",
+)
+@app_commands.autocomplete(
+    folder1=sound_folder1_autocomplete,
+    folder2=sound_folder2_autocomplete,
+    folder3=sound_folder3_autocomplete,
+    folder4=sound_folder4_autocomplete,
+    folder5=sound_folder5_autocomplete,
+    folder6=sound_folder6_autocomplete,
+    folder7=sound_folder7_autocomplete,
+    folder8=sound_folder8_autocomplete,
+    folder9=sound_folder9_autocomplete,
+    folder10=sound_folder10_autocomplete,
+    folder11=sound_folder11_autocomplete,
+    folder12=sound_folder12_autocomplete,
+    sound=sound_hierarchical_name_autocomplete,
+)
+async def sound_play(
+    interaction: discord.Interaction,
+    folder1: str = "",
+    folder2: str = "",
+    folder3: str = "",
+    folder4: str = "",
+    folder5: str = "",
+    folder6: str = "",
+    folder7: str = "",
+    folder8: str = "",
+    folder9: str = "",
+    folder10: str = "",
+    folder11: str = "",
+    folder12: str = "",
+    sound: str = "",
+):
+    if interaction.guild_id is None:
+        await routed_send(interaction, "Sound commands only work in servers.", ephemeral=True)
+        return
+
+    start_sound_scan()
+    folder_values = [
+        value for value in (
+            folder1, folder2, folder3, folder4, folder5, folder6,
+            folder7, folder8, folder9, folder10, folder11, folder12,
+        ) if value
+    ]
+
+    if not sound.strip():
+        running, _, loaded = sound_scan_status()
+        await routed_send(
+            interaction,
+            (
+                f"Choose folders from left to right and then select `sound`. **{loaded}** sounds are currently loaded"
+                + (" while the library continues scanning." if running else ".")
+                + " If a folder contains more than Discord's autocomplete limit, the next folder field shows "
+                  "alphabetical ranges such as `76-100`; select a range and continue in the following field. "
+                  "When a folder itself contains more than 25 audio files, the next folder field directly shows "
+                  "sound ranges such as `Sounds 76-100`; after choosing one, select the file in `sound`. "
+                  "An exact filename may also be typed and can be found on demand before the full scan completes."
+            ),
+            ephemeral=True,
+        )
+        return
+
+    await routed_defer(interaction, ephemeral=True, thinking=True)
+    lock = get_voice_lock(interaction.guild_id)
+    async with lock:
+        source = None
+        ffmpeg_log = None
+        try:
+            selected_folder, selected_entry = _sound_selected_folder_and_entry(sound, folder_values)
+            if selected_entry is not None:
+                path = selected_entry.path
+            else:
+                # Preserve on-demand playback: a manually typed exact filename
+                # can be resolved while the background catalog is incomplete.
+                path = await asyncio.to_thread(resolve_sound_file, sound, selected_folder)
+
+            voice = await get_or_connect_voice(interaction)
+            ffmpeg = get_ffmpeg_executable()
+
+            # Capture FFmpeg diagnostics. A return code of 1 by itself does not say
+            # whether the file was missing, corrupt, unsupported, or inaccessible.
+            ffmpeg_log = tempfile.TemporaryFile(mode="w+b")
+            source = discord.FFmpegOpusAudio(
+                str(path),
+                executable=ffmpeg,
+                bitrate=128,
+                before_options="-nostdin",
+                options="-vn -sn -dn -loglevel warning",
+                stderr=ffmpeg_log,
+            )
+
+            # A voice WebSocket can reconnect while FFmpeg is being prepared. Do
+            # one readiness check before handing the source to the audio player.
+            if not voice.is_connected():
+                try:
+                    source.cleanup()
+                finally:
+                    source = None
+                if ffmpeg_log is not None:
+                    ffmpeg_log.close()
+                    ffmpeg_log = None
+                voice = await get_or_connect_voice(interaction)
+                ffmpeg_log = tempfile.TemporaryFile(mode="w+b")
+                source = discord.FFmpegOpusAudio(
+                    str(path),
+                    executable=ffmpeg,
+                    bitrate=128,
+                    before_options="-nostdin",
+                    options="-vn -sn -dn -loglevel warning",
+                    stderr=ffmpeg_log,
+                )
+
+            if voice.is_playing() or voice.is_paused():
+                voice.stop()
+
+            loop = asyncio.get_running_loop()
+            captured_log = ffmpeg_log
+
+            def audio_finished(error):
+                diagnostic = _read_ffmpeg_log(captured_log)
+                try:
+                    if captured_log is not None:
+                        captured_log.close()
+                except Exception:
+                    pass
+
+                if error or diagnostic:
+                    level = logging.ERROR if error else logging.WARNING
+                    logger.log(
+                        level,
+                        "Sound playback finished for %s%s%s",
+                        path.name,
+                        f" with {type(error).__name__}: {error}" if error else "",
+                        f" | FFmpeg: {diagnostic}" if diagnostic else "",
+                    )
+
+                if error:
+                    async def report_playback_error():
+                        try:
+                            message = f"Playback stopped with an audio error: {type(error).__name__}: {error}"
+                            if diagnostic:
+                                message += "\nFFmpeg: " + diagnostic[:1200]
+                            await routed_send(
+                                interaction,
+                                message,
+                                ephemeral=True,
+                            )
+                        except Exception:
+                            logger.debug("Could not report asynchronous audio error", exc_info=True)
+
+                    try:
+                        asyncio.run_coroutine_threadsafe(report_playback_error(), loop)
+                    except Exception:
+                        logger.debug("Could not schedule asynchronous audio error report", exc_info=True)
+
+            voice.play(source, after=audio_finished)
+            source = None
+            ffmpeg_log = None  # owned by the after-callback now
+        except Exception as exc:
+            diagnostic = _read_ffmpeg_log(ffmpeg_log)
+            if source is not None:
+                try:
+                    source.cleanup()
+                except Exception:
+                    pass
+            if ffmpeg_log is not None:
+                try:
+                    ffmpeg_log.close()
+                except Exception:
+                    pass
+            logger.error(
+                "/sound play failed for %r: %s: %s%s",
+                sound, type(exc).__name__, exc,
+                f" | FFmpeg: {diagnostic}" if diagnostic else "",
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+            detail = f"Could not play sound: {type(exc).__name__}: {exc}"
+            if diagnostic:
+                detail += "\nFFmpeg: " + diagnostic[:1200]
+            await routed_send(
+                interaction,
+                detail,
+                ephemeral=True,
+            )
+            return
+
+    running, _, loaded = sound_scan_status()
+    scan_note = f" Library scan continues in the background ({loaded} loaded)." if running else ""
+    await routed_send(
+        interaction,
+        f"Playing **{path.name}** ({_human_sound_size(path.stat().st_size)}) in **{voice.channel.name}**.{scan_note}",
+        ephemeral=True,
+    )
+
+
+@sound_group.command(name="pause", description="Pause the current sound.")
+async def sound_pause(interaction: discord.Interaction):
+    voice = interaction.guild.voice_client if interaction.guild else None
+    if voice is None or not voice.is_playing():
+        await routed_send(interaction, "Nothing is playing.", ephemeral=True); return
+    try:
+        require_voice_control(interaction, voice)
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    voice.pause(); await routed_send(interaction, "Paused.", ephemeral=True)
+
+
+@sound_group.command(name="resume", description="Resume the paused sound.")
+async def sound_resume(interaction: discord.Interaction):
+    voice = interaction.guild.voice_client if interaction.guild else None
+    if voice is None or not voice.is_paused():
+        await routed_send(interaction, "Nothing is paused.", ephemeral=True); return
+    try:
+        require_voice_control(interaction, voice)
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    voice.resume(); await routed_send(interaction, "Resumed.", ephemeral=True)
+
+
+@sound_group.command(name="stop", description="Stop the current sound.")
+async def sound_stop(interaction: discord.Interaction):
+    voice = interaction.guild.voice_client if interaction.guild else None
+    if voice is None:
+        await routed_send(interaction, "The bot is not in a voice channel.", ephemeral=True); return
+    try:
+        require_voice_control(interaction, voice)
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    if voice.is_playing() or voice.is_paused(): voice.stop(); text = "Playback stopped."
+    else: text = "Nothing is playing."
+    await routed_send(interaction, text, ephemeral=True)
+
+
+@sound_group.command(name="leave", description="Leave the current voice channel.")
+async def sound_leave(interaction: discord.Interaction):
+    voice = interaction.guild.voice_client if interaction.guild else None
+    if voice is None:
+        await routed_send(interaction, "The bot is not connected to voice.", ephemeral=True); return
+    try:
+        require_voice_control(interaction, voice)
+    except ValueError as exc:
+        await routed_send(interaction, str(exc), ephemeral=True); return
+    if voice.is_playing() or voice.is_paused(): voice.stop()
+    await voice.disconnect(force=True); await routed_send(interaction, "Disconnected.", ephemeral=True)
+
+
+bot.tree.add_command(sound_group)
+
+
+# ============================================================
+# CLASSICAL CIPHERS
+# ============================================================
+
+classical = app_commands.Group(name="classical", description="Classical and historical cryptography.")
+classical_substitution = app_commands.Group(name="substitution", description="Substitution ciphers.", parent=classical)
+classical_poly = app_commands.Group(name="polyalphabetic", description="Polyalphabetic ciphers.", parent=classical)
+classical_polygraphic = app_commands.Group(name="polygraphic", description="Polygraphic and matrix ciphers.", parent=classical)
+classical_fractionation = app_commands.Group(name="fractionation", description="Fractionation ciphers.", parent=classical)
+classical_transposition = app_commands.Group(name="transposition", description="Transposition ciphers.", parent=classical)
+classical_morse = app_commands.Group(name="morse", description="Morse-derived ciphers.", parent=classical)
+classical_machines = app_commands.Group(name="machines", description="Historical cipher-machine simulations.", parent=classical)
+classical_advanced = app_commands.Group(name="advanced", description="Other advanced classical ciphers.", parent=classical)
+
+
+# ---------- substitution / polyalphabetic helpers ----------
+
+def caesar_cipher(text: str, shift: int, decrypt: bool = False) -> str:
+    if decrypt: shift = -shift
+    return "".join(shift_char(c, shift) for c in text)
+
+
+def atbash_cipher(text: str) -> str:
+    out = []
+    for c in text:
+        if is_ascii_letter(c):
+            value = chr(90 - (ord(c.upper()) - 65))
+            out.append(value.lower() if c.islower() else value)
+        else: out.append(c)
+    return "".join(out)
+
+
+def affine_cipher(text: str, a: int, b: int, decrypt: bool = False) -> str:
+    inv = mod_inverse(a, 26)
+    out = []
+    for c in text:
+        if not is_ascii_letter(c): out.append(c); continue
+        x = ord(c.upper()) - 65
+        y = (inv * (x - b)) % 26 if decrypt else (a * x + b) % 26
+        value = chr(65 + y); out.append(value.lower() if c.islower() else value)
+    return "".join(out)
+
+
+def mono_substitution(text: str, cipher_alphabet: str, decrypt: bool = False) -> str:
+    cipher_alphabet = cipher_alphabet.upper()
+    if len(cipher_alphabet) != 26 or set(cipher_alphabet) != set(ALPHABET):
+        raise ValueError("Cipher alphabet must contain A-Z exactly once.")
+    source, target = (cipher_alphabet, ALPHABET) if decrypt else (ALPHABET, cipher_alphabet)
+    out = []
+    for c in text:
+        if not is_ascii_letter(c): out.append(c); continue
+        value = target[source.index(c.upper())]
+        out.append(value.lower() if c.islower() else value)
+    return "".join(out)
+
+
+def vigenere_cipher(text: str, key: str, decrypt: bool = False) -> str:
+    key = letters_only(key)
+    if not key: raise ValueError("Key required.")
+    out = []; ki = 0
+    for c in text:
+        if not is_ascii_letter(c): out.append(c); continue
+        shift = ord(key[ki % len(key)]) - 65
+        out.append(shift_char(c, -shift if decrypt else shift)); ki += 1
+    return "".join(out)
+
+
+def beaufort_cipher(text: str, key: str, variant: bool = False, decrypt: bool = False) -> str:
+    key = letters_only(key)
+    if not key: raise ValueError("Key required.")
+    out = []; ki = 0
+    for c in text:
+        if not is_ascii_letter(c): out.append(c); continue
+        p = ord(c.upper()) - 65; k = ord(key[ki % len(key)]) - 65
+        if variant:
+            value = (p - k) % 26 if not decrypt else (p + k) % 26
+        else:
+            value = (k - p) % 26  # reciprocal
+        ch = chr(65 + value); out.append(ch.lower() if c.islower() else ch); ki += 1
+    return "".join(out)
+
+
+PORTA_ROWS = [
+    "NOPQRSTUVWXYZABCDEFGHIJKLM", "NOPQRSTUVWXYZABCDEFGHIJKLM",
+    "OPQRSTUVWXYZNMABCDEFGHIJKL", "OPQRSTUVWXYZNMABCDEFGHIJKL",
+    "PQRSTUVWXYZNOLMABCDEFGHIJK", "PQRSTUVWXYZNOLMABCDEFGHIJK",
+    "QRSTUVWXYZNOPKLMABCDEFGHIJ", "QRSTUVWXYZNOPKLMABCDEFGHIJ",
+    "RSTUVWXYZNOPQJKLMABCDEFGHI", "RSTUVWXYZNOPQJKLMABCDEFGHI",
+    "STUVWXYZNOPQRIJKLMABCDEFGH", "STUVWXYZNOPQRIJKLMABCDEFGH",
+    "TUVWXYZNOPQRSHIJKLMABCDEFG", "TUVWXYZNOPQRSHIJKLMABCDEFG",
+    "UVWXYZNOPQRSTGHIJKLMABCDEF", "UVWXYZNOPQRSTGHIJKLMABCDEF",
+    "VWXYZNOPQRSTUFGHIJKLMABCDE", "VWXYZNOPQRSTUFGHIJKLMABCDE",
+    "WXYZNOPQRSTUVEFGHIJKLMABCD", "WXYZNOPQRSTUVEFGHIJKLMABCD",
+    "XYZNOPQRSTUVWDEFGHIJKLMABC", "XYZNOPQRSTUVWDEFGHIJKLMABC",
+    "YZNOPQRSTUVWXCDEFGHIJKLMAB", "YZNOPQRSTUVWXCDEFGHIJKLMAB",
+    "ZNOPQRSTUVWXYBCDEFGHIJKLMA", "ZNOPQRSTUVWXYBCDEFGHIJKLMA",
+]
+
+
+def porta_cipher(text: str, key: str) -> str:
+    key = letters_only(key)
+    if not key: raise ValueError("Key required.")
+    out=[]; ki=0
+    for c in text:
+        if not is_ascii_letter(c): out.append(c); continue
+        row = PORTA_ROWS[ord(key[ki % len(key)]) - 65]
+        value = row[ord(c.upper()) - 65]
+        out.append(value.lower() if c.islower() else value); ki += 1
+    return "".join(out)
+
+
+def autokey_cipher(text: str, key: str, decrypt: bool = False) -> str:
+    key = letters_only(key)
+    if not key: raise ValueError("Key required.")
+    clean_positions = [i for i,c in enumerate(text) if is_ascii_letter(c)]
+    source_letters = [text[i].upper() for i in clean_positions]
+    out_letters=[]; stream=list(key)
+    for i, c in enumerate(source_letters):
+        k = ord(stream[i]) - 65
+        x = ord(c) - 65
+        if decrypt:
+            p = (x - k) % 26; out_letters.append(chr(65+p)); stream.append(chr(65+p))
+        else:
+            out_letters.append(chr(65 + (x + k) % 26)); stream.append(c)
+    result=list(text)
+    for idx, value in zip(clean_positions, out_letters): result[idx] = value.lower() if text[idx].islower() else value
+    return "".join(result)
+
+
+def gronsfeld_cipher(text: str, numeric_key: str, decrypt: bool=False) -> str:
+    digits = [int(c) for c in numeric_key if c.isdigit()]
+    if not digits: raise ValueError("Numeric key required.")
+    out=[]; ki=0
+    for c in text:
+        if not is_ascii_letter(c): out.append(c); continue
+        shift=digits[ki%len(digits)]; out.append(shift_char(c, -shift if decrypt else shift)); ki+=1
+    return "".join(out)
+
+
+def running_key_cipher(text: str, key: str, decrypt: bool=False) -> str:
+    key_letters=letters_only(key); required=sum(is_ascii_letter(c) for c in text)
+    if len(key_letters)<required: raise ValueError(f"Running key too short: need at least {required} letters.")
+    out=[]; i=0
+    for c in text:
+        if not is_ascii_letter(c): out.append(c); continue
+        shift=ord(key_letters[i])-65; out.append(shift_char(c,-shift if decrypt else shift)); i+=1
+    return "".join(out)
+
+
+def interrupted_vigenere(text: str,key: str,decrypt: bool=False)->str:
+    key=letters_only(key)
+    if not key: raise ValueError("Key required.")
+    out=[]; ki=0
+    for c in text:
+        if is_ascii_letter(c):
+            shift=ord(key[ki%len(key)])-65; out.append(shift_char(c,-shift if decrypt else shift)); ki+=1
+        else:
+            out.append(c)
+            if c.isspace(): ki=0
+    return "".join(out)
+
+
+def progressive_vigenere(text: str,key: str,progression:int=1,decrypt:bool=False)->str:
+    key=letters_only(key)
+    if not key: raise ValueError("Key required.")
+    out=[]; i=0
+    for c in text:
+        if not is_ascii_letter(c): out.append(c); continue
+        base=ord(key[i%len(key)])-65; cycle=i//len(key); shift=(base+cycle*progression)%26
+        out.append(shift_char(c,-shift if decrypt else shift)); i+=1
+    return "".join(out)
+
+
+def progressive_caesar(text:str,initial_shift:int,progression:int,period:int,decrypt:bool=False)->str:
+    if period<1: raise ValueError("Period must be >=1.")
+    out=[]; i=0
+    for c in text:
+        if not is_ascii_letter(c): out.append(c); continue
+        shift=(initial_shift+(i//period)*progression)%26; out.append(shift_char(c,-shift if decrypt else shift)); i+=1
+    return "".join(out)
+
+
+# ---------- transposition ----------
+
+def rail_fence(text: str, rails: int, decrypt: bool=False) -> str:
+    if rails < 2: raise ValueError("Rails must be >=2.")
+    if len(text) <= 1: return text
+    pattern=list(range(rails))+list(range(rails-2,0,-1))
+    idx=[pattern[i%len(pattern)] for i in range(len(text))]
+    if not decrypt:
+        return "".join(text[i] for r in range(rails) for i,x in enumerate(idx) if x==r)
+    counts=[idx.count(r) for r in range(rails)]; rails_data=[]; pos=0
+    for count in counts: rails_data.append(list(text[pos:pos+count])); pos+=count
+    return "".join(rails_data[r].pop(0) for r in idx)
+
+
+def columnar_encrypt(text:str,key:str)->str:
+    clean_key=letters_only(key)
+    if not clean_key: raise ValueError("Key required.")
+    width=len(clean_key); rows=[text[i:i+width] for i in range(0,len(text),width)]; order=column_order(clean_key)
+    return "".join(row[col] for col in order for row in rows if col<len(row))
+
+
+def columnar_decrypt(text:str,key:str)->str:
+    clean_key=letters_only(key)
+    if not clean_key: raise ValueError("Key required.")
+    n=len(text); width=len(clean_key); full,extra=divmod(n,width); lengths=[full+(1 if c<extra else 0) for c in range(width)]; order=column_order(clean_key)
+    columns={}; pos=0
+    for c in order: columns[c]=list(text[pos:pos+lengths[c]]); pos+=lengths[c]
+    out=[]
+    for r in range(full+(1 if extra else 0)):
+        for c in range(width):
+            if r<len(columns[c]): out.append(columns[c][r])
+    return "".join(out)
+
+
+def myszkowski_groups(key:str)->list[int]:
+    clean=letters_only(key)
+    if not clean: raise ValueError("Key required.")
+    uniq=sorted(set(clean)); mapping={ch:i for i,ch in enumerate(uniq)}
+    return [mapping[ch] for ch in clean]
+
+
+def myszkowski_cipher(text:str,key:str,decrypt:bool=False)->str:
+    groups=myszkowski_groups(key); width=len(groups); n=len(text)
+    coords=[(r,c) for r in range((n+width-1)//width) for c in range(width) if r*width+c<n]
+    read=[]
+    for g in sorted(set(groups)):
+        cols=[c for c,x in enumerate(groups) if x==g]
+        if len(cols)==1:
+            c=cols[0]; read.extend((r,c) for r in range((n+width-1)//width) if r*width+c<n)
+        else:
+            read.extend((r,c) for r in range((n+width-1)//width) for c in cols if r*width+c<n)
+    if not decrypt:
+        return "".join(text[r*width+c] for r,c in read)
+    grid={coord:ch for coord,ch in zip(read,text)}
+    return "".join(grid[c] for c in coords)
+
+
+def route_cipher(text:str,width:int,decrypt:bool=False,snake:bool=False)->str:
+    if width<2: raise ValueError("Width must be >=2.")
+    height=(len(text)+width-1)//width; padded=text.ljust(width*height,"X")
+    coords=[]
+    for c in range(width):
+        rows=range(height) if not snake or c%2==0 else range(height-1,-1,-1)
+        coords.extend((r,c) for r in rows)
+    if not decrypt:
+        return "".join(padded[r*width+c] for r,c in coords)
+    grid={coord:ch for coord,ch in zip(coords,padded)}
+    return "".join(grid[(r,c)] for r in range(height) for c in range(width))
+
+
+# ---------- polygraphic ----------
+
+def prepare_playfair(text:str)->list[tuple[str,str]]:
+    clean=letters_only(text).replace("J","I"); pairs=[]; i=0
+    while i<len(clean):
+        a=clean[i]; b=clean[i+1] if i+1<len(clean) else "X"
+        if a==b: pairs.append((a,"X")); i+=1
+        else: pairs.append((a,b)); i+=2
+    return pairs
+
+
+def playfair_cipher(text:str,key:str,decrypt:bool=False)->str:
+    square=keyed_square25(key); pos={ch:divmod(i,5) for i,ch in enumerate(square)}; out=[]
+    clean=letters_only(text).replace("J","I")
+    pairs=[(clean[i],clean[i+1]) for i in range(0,len(clean),2)] if decrypt else prepare_playfair(text)
+    if decrypt and len(clean)%2: raise ValueError("Playfair ciphertext length must be even.")
+    for a,b in pairs:
+        ra,ca=pos[a]; rb,cb=pos[b]
+        if ra==rb:
+            d=-1 if decrypt else 1; out.extend((square[ra*5+(ca+d)%5],square[rb*5+(cb+d)%5]))
+        elif ca==cb:
+            d=-1 if decrypt else 1; out.extend((square[((ra+d)%5)*5+ca],square[((rb+d)%5)*5+cb]))
+        else: out.extend((square[ra*5+cb],square[rb*5+ca]))
+    return "".join(out)
+
+
+def two_square_cipher(text:str,left_key:str,right_key:str,decrypt:bool=False)->str:
+    left=keyed_square25(left_key); right=keyed_square25(right_key); lp={c:divmod(i,5) for i,c in enumerate(left)}; rp={c:divmod(i,5) for i,c in enumerate(right)}
+    clean=letters_only(text).replace("J","I")
+    if not decrypt and len(clean)%2: clean+="X"
+    if decrypt and len(clean)%2: raise ValueError("Ciphertext must have even length.")
+    out=[]
+    for i in range(0,len(clean),2):
+        a,b=clean[i],clean[i+1]
+        if decrypt:
+            r1,c2=rp[a]; r2,c1=lp[b]; out.extend((left[r1*5+c1],right[r2*5+c2]))
+        else:
+            r1,c1=lp[a]; r2,c2=rp[b]; out.extend((right[r1*5+c2],left[r2*5+c1]))
+    return "".join(out)
+
+
+def four_square_cipher(text:str,key1:str,key2:str,decrypt:bool=False)->str:
+    plain=ALPHABET25; s1=keyed_square25(key1); s2=keyed_square25(key2); pp={c:divmod(i,5) for i,c in enumerate(plain)}; p1={c:divmod(i,5) for i,c in enumerate(s1)}; p2={c:divmod(i,5) for i,c in enumerate(s2)}
+    clean=letters_only(text).replace("J","I")
+    if len(clean)%2: clean += "X" if not decrypt else ""
+    if len(clean)%2: raise ValueError("Ciphertext must have even length.")
+    out=[]
+    for i in range(0,len(clean),2):
+        a,b=clean[i],clean[i+1]
+        if decrypt:
+            ra,cb=p1[a]; rb,ca=p2[b]; out.extend((plain[ra*5+ca], plain[rb*5+cb]))
+        else:
+            ra,ca=pp[a]; rb,cb=pp[b]; out.extend((s1[ra*5+cb],s2[rb*5+ca]))
+    return "".join(out)
+
+
+def hill2_cipher(text:str,a:int,b:int,c:int,d:int,decrypt:bool=False)->str:
+    matrix=[[a%26,b%26],[c%26,d%26]]; det=(a*d-b*c)%26
+    if math.gcd(det,26)!=1: raise ValueError("Hill matrix is not invertible modulo 26.")
+    if decrypt:
+        inv=mod_inverse(det,26); matrix=[[(d*inv)%26,(-b*inv)%26],[(-c*inv)%26,(a*inv)%26]]
+    clean=letters_only(text)
+    if len(clean)%2: clean+="X"
+    out=[]
+    for i in range(0,len(clean),2):
+        x,y=ord(clean[i])-65,ord(clean[i+1])-65; out.extend((chr(65+(matrix[0][0]*x+matrix[0][1]*y)%26),chr(65+(matrix[1][0]*x+matrix[1][1]*y)%26)))
+    return "".join(out)
+
+
+def determinant3(m):
+    return m[0][0]*(m[1][1]*m[2][2]-m[1][2]*m[2][1])-m[0][1]*(m[1][0]*m[2][2]-m[1][2]*m[2][0])+m[0][2]*(m[1][0]*m[2][1]-m[1][1]*m[2][0])
+
+
+def inverse_matrix3_mod26(m):
+    det=determinant3(m)%26; inv_det=mod_inverse(det,26); cof=[[0]*3 for _ in range(3)]
+    for r in range(3):
+        for c in range(3):
+            vals=[[m[rr][cc] for cc in range(3) if cc!=c] for rr in range(3) if rr!=r]; val=vals[0][0]*vals[1][1]-vals[0][1]*vals[1][0]
+            cof[r][c]=((-val if (r+c)%2 else val)%26)
+    adj=[[cof[c][r] for c in range(3)] for r in range(3)]
+    return [[adj[r][c]*inv_det%26 for c in range(3)] for r in range(3)]
+
+
+def hill3_cipher(text:str,key:str,decrypt:bool=False)->str:
+    nums=[int(x)%26 for x in re.findall(r"-?\d+",key)]
+    if len(nums)!=9: raise ValueError("Hill 3x3 key requires exactly 9 integers.")
+    m=[nums[i:i+3] for i in range(0,9,3)]
+    if math.gcd(determinant3(m)%26,26)!=1: raise ValueError("Hill matrix is not invertible modulo 26.")
+    if decrypt: m=inverse_matrix3_mod26(m)
+    clean=letters_only(text)
+    while len(clean)%3: clean+="X"
+    out=[]
+    for i in range(0,len(clean),3):
+        v=[ord(clean[i+j])-65 for j in range(3)]
+        out.extend(chr(65+sum(m[r][c]*v[c] for c in range(3))%26) for r in range(3))
+    return "".join(out)
+
+
+# ---------- fractionation ----------
+
+def polybius_cipher(text:str,key:str="",decrypt:bool=False)->str:
+    square=keyed_square25(key)
+    if decrypt:
+        tokens=re.findall(r"[1-5]{2}",text); return "".join(square[(int(t[0])-1)*5+int(t[1])-1] for t in tokens)
+    out=[]
+    for c in letters_only(text).replace("J","I"):
+        r,cx=divmod(square.index(c),5); out.append(f"{r+1}{cx+1}")
+    return " ".join(out)
+
+
+BACON26={chr(65+i):format(i,"05b").replace("0","a").replace("1","b") for i in range(26)}
+BACON26_REV={v:k for k,v in BACON26.items()}
+
+
+def bacon_cipher(text:str,decrypt:bool=False)->str:
+    if decrypt:
+        clean="".join(c.lower() for c in text if c.lower() in "ab"); return "".join(BACON26_REV.get(clean[i:i+5],"?") for i in range(0,len(clean)-4,5))
+    return " ".join(BACON26[c] for c in letters_only(text))
+
+
+def bifid_cipher(text:str,key:str,period:int=5,decrypt:bool=False)->str:
+    square=keyed_square25(key); clean=letters_only(text).replace("J","I"); pos={c:divmod(i,5) for i,c in enumerate(square)}; out=[]
+    for start in range(0,len(clean),period):
+        chunk=clean[start:start+period]
+        if decrypt:
+            nums=[]
+            for c in chunk:
+                r,col=pos[c]; nums.extend((r,col))
+            half=len(nums)//2; rows,cols=nums[:half],nums[half:]
+            out.extend(square[rows[i]*5+cols[i]] for i in range(len(chunk)))
+        else:
+            rows=[]; cols=[]
+            for c in chunk:
+                r,col=pos[c]; rows.append(r); cols.append(col)
+            nums=rows+cols
+            out.extend(square[nums[i]*5+nums[i+1]] for i in range(0,len(nums),2))
+    return "".join(out)
+
+
+def trifid_maps(key:str):
+    alphabet=keyed_alphabet(TRIFID_ALPHABET,key); coords={}; reverse={}
+    for i,ch in enumerate(alphabet):
+        a=i//9; b=(i%9)//3; c=i%3; coords[ch]=(a,b,c); reverse[(a,b,c)]=ch
+    return alphabet,coords,reverse
+
+
+def trifid_cipher(text:str,key:str,period:int=5,decrypt:bool=False)->str:
+    _,coords,rev=trifid_maps(key); clean="".join(c for c in text.upper() if c in TRIFID_ALPHABET); out=[]
+    for start in range(0,len(clean),period):
+        chunk=clean[start:start+period]
+        if decrypt:
+            nums=[]
+            for c in chunk: nums.extend(coords[c])
+            n=len(chunk); rows=[nums[0:n],nums[n:2*n],nums[2*n:3*n]]
+            out.extend(rev[(rows[0][i],rows[1][i],rows[2][i])] for i in range(n))
+        else:
+            nums=[]
+            for axis in range(3): nums.extend(coords[c][axis] for c in chunk)
+            out.extend(rev[tuple(nums[i:i+3])] for i in range(0,len(nums),3))
+    return "".join(out)
+
+
+def adfgx_fractionate(text:str,key:str,labels:str)->str:
+    size=len(labels); alphabet=ALPHABET25 if size==5 else ALPHABET36; square=keyed_alphabet(alphabet,key); clean="".join(c for c in text.upper().replace("J","I") if c in alphabet); out=[]
+    for c in clean:
+        r,col=divmod(square.index(c),size); out.extend((labels[r],labels[col]))
+    return "".join(out)
+
+
+def adfgx_defractionate(text:str,key:str,labels:str)->str:
+    size=len(labels); alphabet=ALPHABET25 if size==5 else ALPHABET36; square=keyed_alphabet(alphabet,key); clean="".join(c for c in text.upper() if c in labels)
+    if len(clean)%2: raise ValueError("Fractionated text must have even length.")
+    out=[]
+    for i in range(0,len(clean),2): out.append(square[labels.index(clean[i])*size+labels.index(clean[i+1])])
+    return "".join(out)
+
+
+def adfg_cipher(text:str,square_key:str,transposition_key:str,labels:str,decrypt:bool=False)->str:
+    return adfgx_defractionate(columnar_decrypt(text,transposition_key),square_key,labels) if decrypt else columnar_encrypt(adfgx_fractionate(text,square_key,labels),transposition_key)
+
+
+MORSE = {
+    "A":".-","B":"-...","C":"-.-.","D":"-..","E":".","F":"..-.","G":"--.","H":"....","I":"..","J":".---","K":"-.-","L":".-..","M":"--","N":"-.","O":"---","P":".--.","Q":"--.-","R":".-.","S":"...","T":"-","U":"..-","V":"...-","W":".--","X":"-..-","Y":"-.--","Z":"--..",
+    "0":"-----","1":".----","2":"..---","3":"...--","4":"....-","5":".....","6":"-....","7":"--...","8":"---..","9":"----.",
+}
+MORSE_REVERSE={v:k for k,v in MORSE.items()}
+
+
+def plaintext_to_morse_stream(text:str)->str:
+    words=[]
+    for word in text.upper().split():
+        enc=[MORSE[c] for c in word if c in MORSE]
+        if enc: words.append("x".join(enc))
+    return "xx".join(words)
+
+
+def morse_stream_to_plaintext(stream:str)->str:
+    words=[]
+    for word in stream.strip("x").split("xx"):
+        if not word: continue
+        letters=[]
+        for symbol in word.split("x"):
+            if symbol not in MORSE_REVERSE: raise ValueError(f"Invalid Morse sequence: {symbol}")
+            letters.append(MORSE_REVERSE[symbol])
+        words.append("".join(letters))
+    return " ".join(words)
+
+
+def pollux_cipher(text:str,dots:str="0346",dashes:str="278",separators:str="159",decrypt:bool=False)->str:
+    combined=dots+dashes+separators
+    if not dots or not dashes or not separators or len(set(combined))!=len(combined): raise ValueError("Pollux pools must be non-empty and non-overlapping.")
+    if decrypt:
+        mapping={**{c:"." for c in dots},**{c:"-" for c in dashes},**{c:"x" for c in separators}}; stream=[]
+        for c in text:
+            if c.isspace(): continue
+            if c not in mapping: raise ValueError(f"Unknown Pollux symbol: {c}")
+            stream.append(mapping[c])
+        return morse_stream_to_plaintext("".join(stream))
+    pools={".":dots,"-":dashes,"x":separators}; return "".join(secrets.choice(pools[c]) for c in plaintext_to_morse_stream(text))
+
+
+MORBIT_PAIRS=["..",".-",".x","-.","--","-x","x.","x-","xx"]
+
+def stable_keyword_ranks(keyword:str)->list[int]:
+    keyword=letters_only(keyword)
+    if not keyword: raise ValueError("Keyword required.")
+    order=sorted(range(len(keyword)),key=lambda i:(keyword[i],i)); ranks=[0]*len(keyword)
+    for rank,index in enumerate(order,1): ranks[index]=rank
+    return ranks
+
+
+def morbit_cipher(text:str,key:str,decrypt:bool=False)->str:
+    clean=key.strip(); perm=[int(c) for c in clean] if len(clean)==9 and set(clean)==set("123456789") else stable_keyword_ranks(clean)
+    if len(perm)!=9 or sorted(perm)!=list(range(1,10)): raise ValueError("Morbit key must be 9 letters or permutation 123456789.")
+    if decrypt:
+        d2p={str(perm[i]):MORBIT_PAIRS[i] for i in range(9)}; digits=re.sub(r"\s+","",text)
+        try: stream="".join(d2p[d] for d in digits)
+        except KeyError as exc: raise ValueError(f"Invalid Morbit digit: {exc.args[0]}") from exc
+        for candidate in ([stream[:-1],stream] if stream.endswith("x") else [stream]):
+            try: return morse_stream_to_plaintext(candidate)
+            except ValueError: pass
+        raise ValueError("Ciphertext does not decode into valid Morse.")
+    stream=plaintext_to_morse_stream(text)
+    if len(stream)%2: stream+="x"
+    p2d={MORBIT_PAIRS[i]:str(perm[i]) for i in range(9)}
+    return "".join(p2d[stream[i:i+2]] for i in range(0,len(stream),2))
+
+
+# ---------- advanced ----------
+
+def quagmire_cipher(text:str,variant:str,indicator:str,key1:str="",key2:str="",decrypt:bool=False)->str:
+    variant=variant.upper(); indicator=letters_only(indicator)
+    if not indicator: raise ValueError("Indicator key required.")
+    if variant=="I": plain=keyed_alphabet(ALPHABET,key1); cipher=ALPHABET
+    elif variant=="II": plain=ALPHABET; cipher=keyed_alphabet(ALPHABET,key1)
+    elif variant=="III": plain=cipher=keyed_alphabet(ALPHABET,key1)
+    elif variant=="IV": plain=keyed_alphabet(ALPHABET,key1); cipher=keyed_alphabet(ALPHABET,key2)
+    else: raise ValueError("Variant must be I, II, III or IV.")
+    plain_a=plain.index("A"); out=[]; ki=0
+    for ch in text:
+        if not is_ascii_letter(ch): out.append(ch); continue
+        anchor=cipher.index(indicator[ki%len(indicator)])
+        if decrypt:
+            relative=(cipher.index(ch.upper())-anchor)%26; value=plain[(plain_a+relative)%26]
+        else:
+            relative=(plain.index(ch.upper())-plain_a)%26; value=cipher[(anchor+relative)%26]
+        out.append(value.lower() if ch.islower() else value); ki+=1
+    return "".join(out)
+
+
+def parse_homophonic_key(text:str):
+    enc={}; dec={}
+    for assignment in [x.strip() for x in text.split(";") if x.strip()]:
+        if "=" not in assignment: raise ValueError(f"Invalid mapping: {assignment}")
+        letter,values=assignment.split("=",1); letter=letter.strip().upper()
+        if len(letter)!=1 or letter not in ALPHABET: raise ValueError(f"Invalid plaintext letter: {letter}")
+        symbols=[x.strip() for x in values.split(",") if x.strip()]
+        if not symbols: raise ValueError(f"{letter} has no homophones.")
+        enc[letter]=symbols
+        for symbol in symbols:
+            if symbol in dec: raise ValueError(f"Duplicate homophone: {symbol}")
+            dec[symbol]=letter
+    return enc,dec
+
+
+def homophonic_cipher(text:str,key:str,decrypt:bool=False)->str:
+    enc,dec=parse_homophonic_key(key)
+    if decrypt:
+        out=[]
+        for token in text.split():
+            if token=="/": out.append(" "); continue
+            if token not in dec: raise ValueError(f"Unknown homophone: {token}")
+            out.append(dec[token])
+        return "".join(out)
+    out=[]
+    for c in text.upper():
+        if c in ALPHABET:
+            if c not in enc: raise ValueError(f"No mapping for {c}.")
+            out.append(secrets.choice(enc[c]))
+        elif c.isspace(): out.append("/")
+    return " ".join(out)
+
+
+# ---------- commands ----------
+
+@classical_substitution.command(name="caesar", description="Caesar shift cipher.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_caesar(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,shift:app_commands.Range[int,0,25]=3): await send_text_result(i,caesar_cipher(text,shift,action=="decrypt"))
+
+@classical_substitution.command(name="atbash", description="Atbash substitution cipher.")
+async def c_atbash(i:discord.Interaction,text:str=DEFAULT_CIPHER_TEXT): await send_text_result(i,atbash_cipher(text))
+
+@classical_substitution.command(name="affine", description="Affine substitution cipher.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_affine(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,a:int=5,b:int=8):
+    try: result=affine_cipher(text,a,b,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_substitution.command(name="keyword", description="Keyword monoalphabetic substitution.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_keyword(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="SECRET"): await send_text_result(i,mono_substitution(text,keyed_alphabet(ALPHABET,key or "SECRET"),action=="decrypt"))
+
+@classical_substitution.command(name="custom", description="Custom 26-letter substitution alphabet.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_custom(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,alphabet:str=DEFAULT_SUBSTITUTION_ALPHABET):
+    try: result=mono_substitution(text,alphabet,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_substitution.command(name="bacon", description="Bacon A/B encoding.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_bacon(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT): await send_text_result(i,bacon_cipher(text,action=="decrypt"))
+
+
+@classical_poly.command(name="vigenere", description="Vigenere cipher.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_vigenere(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="LEMON"):
+    try: result=vigenere_cipher(text,key,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_poly.command(name="beaufort", description="Reciprocal Beaufort cipher.")
+async def c_beaufort(i:discord.Interaction,text:str=DEFAULT_CIPHER_TEXT,key:str="FORTIFICATION"):
+    try: result=beaufort_cipher(text,key)
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_poly.command(name="variant_beaufort", description="Variant Beaufort cipher.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_variant_beaufort(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="LEMON"):
+    try: result=beaufort_cipher(text,key,True,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_poly.command(name="porta", description="Porta cipher (reciprocal).")
+async def c_porta(i:discord.Interaction,text:str=DEFAULT_CIPHER_TEXT,key:str="KEY"):
+    try: result=porta_cipher(text,key)
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_poly.command(name="autokey", description="Plaintext-autokey Vigenere.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_autokey(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="QUEENLY"):
+    try: result=autokey_cipher(text,key,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_poly.command(name="gronsfeld", description="Gronsfeld numeric-key cipher.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_gronsfeld(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="31415"):
+    try: result=gronsfeld_cipher(text,key,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_poly.command(name="running_key", description="Non-repeating running-key Vigenere.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_running(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="THERIVERFLOWSFOREVER"):
+    try: result=running_key_cipher(text,key,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_poly.command(name="interrupted_vigenere", description="Vigenere key restarts on whitespace.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_interrupt(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="LEMON"):
+    try: result=interrupted_vigenere(text,key,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_poly.command(name="progressive", description="Progressive-key Vigenere.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_prog(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="LEMON",progression:app_commands.Range[int,1,25]=1):
+    try: result=progressive_vigenere(text,key,progression,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_poly.command(name="progressive_caesar", description="Caesar shift changes periodically.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_prog_caesar(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,initial_shift:app_commands.Range[int,0,25]=3,progression:app_commands.Range[int,1,25]=1,period:app_commands.Range[int,1,100]=1): await send_text_result(i,progressive_caesar(text,initial_shift,progression,period,action=="decrypt"))
+
+
+@classical_transposition.command(name="rail_fence", description="Rail Fence transposition.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_rail(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,rails:app_commands.Range[int,2,100]=3): await send_text_result(i,rail_fence(text,rails,action=="decrypt"))
+
+@classical_transposition.command(name="columnar", description="Columnar transposition.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_columnar(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="ZEBRAS"):
+    try: result=columnar_decrypt(text,key) if action=="decrypt" else columnar_encrypt(text,key)
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_transposition.command(name="double_columnar", description="Double columnar transposition using two keys.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_double_col(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key1:str="ZEBRAS",key2:str="STRIPE"):
+    try: result=columnar_decrypt(columnar_decrypt(text,key2),key1) if action=="decrypt" else columnar_encrypt(columnar_encrypt(text,key1),key2)
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_transposition.command(name="myszkowski", description="Myszkowski transposition.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_mysz(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="BANANA"):
+    try: result=myszkowski_cipher(text,key,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_transposition.command(name="route", description="Column route transposition.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_route(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,width:app_commands.Range[int,2,100]=5,snake:bool=False): await send_text_result(i,route_cipher(text,width,action=="decrypt",snake))
+
+
+@classical_polygraphic.command(name="playfair", description="Playfair digraph cipher (I/J combined).")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_playfair(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="MONARCHY"):
+    try: result=playfair_cipher(text,key,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_polygraphic.command(name="two_square", description="Two-Square digraph cipher.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_twosquare(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,left_key:str="EXAMPLE",right_key:str="KEYWORD"):
+    try: result=two_square_cipher(text,left_key,right_key,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_polygraphic.command(name="four_square", description="Four-Square digraph cipher.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_foursquare(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key1:str="EXAMPLE",key2:str="KEYWORD"): await send_text_result(i,four_square_cipher(text,key1,key2,action=="decrypt"))
+
+@classical_polygraphic.command(name="hill2", description="2x2 Hill cipher.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_hill2(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,a:int=3,b:int=3,c:int=2,d:int=5):
+    try: result=hill2_cipher(text,a,b,c,d,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_polygraphic.command(name="hill3", description="3x3 Hill cipher. Key is 9 integers.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_hill3(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="6 24 1 13 16 10 20 17 15"):
+    try: result=hill3_cipher(text,key,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+@classical_fractionation.command(name="polybius", description="Keyed 5x5 Polybius square.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_polybius(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str=""):
+    try: result=polybius_cipher(text,key,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_fractionation.command(name="bifid", description="Bifid fractionation cipher.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_bifid(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="FORTIFICATION",period:app_commands.Range[int,1,100]=5): await send_text_result(i,bifid_cipher(text,key,period,action=="decrypt"))
+
+@classical_fractionation.command(name="trifid", description="Trifid fractionation cipher.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_trifid(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="FORTIFICATION",period:app_commands.Range[int,1,100]=5): await send_text_result(i,trifid_cipher(text,key,period,action=="decrypt"))
+
+@classical_fractionation.command(name="adfgx", description="ADFGX fractionation + columnar transposition.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_adfgx(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,square_key:str="BATTLE",transposition_key:str="CARGO"):
+    try: result=adfg_cipher(text,square_key,transposition_key,"ADFGX",action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_fractionation.command(name="adfgvx", description="ADFGVX fractionation + columnar transposition.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_adfgvx(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,square_key:str="BATTLE",transposition_key:str="CARGO"):
+    try: result=adfg_cipher(text,square_key,transposition_key,"ADFGVX",action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+@classical_morse.command(name="pollux", description="Homophonic Morse-based Pollux cipher.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_pollux(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,dots:str="0346",dashes:str="278",separators:str="159"):
+    try: result=pollux_cipher(text,dots,dashes,separators,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_morse.command(name="morbit", description="Paired-Morse Morbit cipher.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_morbit(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="123456789"):
+    try: result=morbit_cipher(text,key,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+QUAGMIRE_CHOICES=[app_commands.Choice(name=f"Quagmire {v}",value=v) for v in ("I","II","III","IV")]
+@classical_advanced.command(name="quagmire", description="Quagmire I-IV.")
+@app_commands.choices(action=ACTION_CHOICES,variant=QUAGMIRE_CHOICES)
+async def c_quagmire(i:discord.Interaction,action:str="encrypt",variant:str="I",text:str=DEFAULT_CIPHER_TEXT,indicator:str="KEY",key1:str="SECRET",key2:str="CIPHER"):
+    try: result=quagmire_cipher(text,variant,indicator,key1,key2,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_advanced.command(name="homophonic", description="Configurable homophonic substitution.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_homophonic(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str=DEFAULT_HOMOPHONIC_KEY):
+    try: result=homophonic_cipher(text,key,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+bot.tree.add_command(classical)
+
+
+# ============================================================
+# HISTORICAL / MACHINE CIPHERS
+# ============================================================
+
+# ---------- Alberti / Jefferson / M-94 ----------
+
+def alberti_cipher(text:str,inner_alphabet:str,offset:int=0,step_every:int=1,step_size:int=1,decrypt:bool=False)->str:
+    inner=inner_alphabet.upper()
+    if len(inner)!=26 or set(inner)!=set(ALPHABET): raise ValueError("Inner alphabet must be a permutation of A-Z.")
+    if step_every<1: raise ValueError("step_every must be >=1.")
+    out=[]; count=0; pos=offset%26
+    for ch in text:
+        if not is_ascii_letter(ch): out.append(ch); continue
+        rotated=inner[pos:]+inner[:pos]
+        source,target=(rotated,ALPHABET) if decrypt else (ALPHABET,rotated)
+        value=target[source.index(ch.upper())]; out.append(value.lower() if ch.islower() else value)
+        count+=1
+        if count%step_every==0: pos=(pos+step_size)%26
+    return "".join(out)
+
+
+def parse_disks(text:str,required:Optional[int]=None)->list[str]:
+    disks=[x.strip().upper() for x in text.split("|") if x.strip()]
+    if required is not None and len(disks)!=required: raise ValueError(f"Exactly {required} disks are required.")
+    if not disks: raise ValueError("At least one disk is required.")
+    for disk in disks:
+        if len(disk)!=26 or set(disk)!=set(ALPHABET): raise ValueError("Every disk must be a permutation of A-Z.")
+    return disks
+
+
+def jefferson_cipher(text:str,disks_text:str,row_offset:int,decrypt:bool=False,required:Optional[int]=None)->str:
+    disks=parse_disks(disks_text,required); clean=letters_only(text)
+    if len(clean)>len(disks): raise ValueError(f"Text may contain at most {len(disks)} letters for this cylinder setting.")
+    offset=(-row_offset if decrypt else row_offset)%26; out=[]
+    for i,ch in enumerate(clean):
+        disk=disks[i]; index=disk.index(ch); out.append(disk[(index+offset)%26])
+    return "".join(out)
+
+
+@classical_machines.command(name="alberti", description="Configurable Alberti-style cipher disk.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def m_alberti(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,inner_alphabet:str=DEFAULT_ALBERTI_ALPHABET,offset:app_commands.Range[int,0,25]=0,step_every:app_commands.Range[int,1,100]=1,step_size:app_commands.Range[int,1,25]=1):
+    try: result=alberti_cipher(text,inner_alphabet,offset,step_every,step_size,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_machines.command(name="jefferson", description="Jefferson cylinder using user-supplied disk alphabets.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def m_jefferson(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,disks:str=DEFAULT_DEMO_DISKS,row_offset:app_commands.Range[int,1,25]=6):
+    try: result=jefferson_cipher(text,disks,row_offset,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_machines.command(name="m94", description="M-94 style 25-disk cylinder using supplied disk alphabets.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def m_m94(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,disks:str=DEFAULT_DEMO_DISKS,row_offset:app_commands.Range[int,1,25]=6):
+    try: result=jefferson_cipher(text,disks,row_offset,action=="decrypt",25)
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+# ---------- Enigma I / M3 / M4 ----------
+
+ENIGMA_ROTORS = {
+    "I": ("EKMFLGDQVZNTOWYHXUSPAIBRCJ", "Q"),
+    "II": ("AJDKSIRUXBLHWTMCQGZNPYFVOE", "E"),
+    "III": ("BDFHJLCPRTXVZNYEIWGAKMUSQO", "V"),
+    "IV": ("ESOVPZJAYQUIRHXLNFTGKDCMWB", "J"),
+    "V": ("VZBRGITYUPSDNHLXAWMJQOFECK", "Z"),
+    "VI": ("JPGVOUMFYQBENHZRDKASXLICTW", "ZM"),
+    "VII": ("NZJHGRCXMYSWBOUFAIVLPEKQDT", "ZM"),
+    "VIII": ("FKQHTLXOCBJSPDZRAMEWNIUYGV", "ZM"),
+    "BETA": ("LEYJVCNIXWPBQMDRTAKZGFUHOS", ""),
+    "GAMMA": ("FSOKANUERHMBTIYCWLQPZXVGJD", ""),
+}
+ENIGMA_REFLECTORS = {
+    "B": "YRUHQSLDPXNGOKMIEBFZCWVJAT",
+    "C": "FVPJIAOYEDRZXWGCTKUQSBNMHL",
+    "B_THIN": "ENKQAUYWJICOPBLMDXZVFTHRGS",
+    "C_THIN": "RDOBJNTKVEHMLFCWZAXGYIPSUQ",
+}
+
+class EnigmaRotor:
+    def __init__(self,name:str,position:str="A",ring:int=1):
+        if name not in ENIGMA_ROTORS: raise ValueError(f"Unknown rotor {name}.")
+        wiring,notches=ENIGMA_ROTORS[name]; self.name=name; self.wiring=wiring; self.inverse="".join(chr(65+wiring.index(chr(65+i))) for i in range(26)); self.notches=notches
+        if len(position)!=1 or position.upper() not in ALPHABET: raise ValueError("Rotor position must be A-Z.")
+        if not 1<=ring<=26: raise ValueError("Ring setting must be 1-26.")
+        self.position=ord(position.upper())-65; self.ring=ring-1
+    def at_notch(self): return chr(65+self.position) in self.notches
+    def step(self): self.position=(self.position+1)%26
+    def forward(self,x:int)->int:
+        shifted=(x+self.position-self.ring)%26; mapped=ord(self.wiring[shifted])-65; return (mapped-self.position+self.ring)%26
+    def reverse(self,x:int)->int:
+        shifted=(x+self.position-self.ring)%26; mapped=ord(self.inverse[shifted])-65; return (mapped-self.position+self.ring)%26
+
+
+def parse_plugboard(text:str)->dict[str,str]:
+    mapping={c:c for c in ALPHABET}; used=set(); tokens=re.findall(r"[A-Za-z]{2}",text.upper())
+    if len(tokens)>13: raise ValueError("Plugboard allows at most 13 pairs.")
+    for pair in tokens:
+        a,b=pair
+        if a==b or a in used or b in used: raise ValueError("Plugboard pairs must use each letter at most once.")
+        used.update((a,b)); mapping[a]=b; mapping[b]=a
+    return mapping
+
+
+def parse_int_list(text:str,count:int,default:int=1)->list[int]:
+    values=[int(x) for x in re.findall(r"-?\d+",str(text or ""))]
+    if not values:
+        values=[default]*count
+    elif len(values)==1 and count>1:
+        values=values*count
+    elif len(values)!=count:
+        raise ValueError(
+            f"This setup needs {count} ring values, but {len(values)} were supplied. "
+            f"Use one number to apply it to every rotor, or provide exactly {count} numbers."
+        )
+    if any(not 1<=x<=26 for x in values):
+        raise ValueError("Ring settings must be between 1 and 26.")
+    return values
+
+
+def normalize_enigma_defaults(model:str,rotors:str,reflector:str,rings:str,positions:str):
+    model=(model or "M3").strip().upper()
+    if model not in {"I","M3","M4"}:
+        raise ValueError("Model must be I, M3 or M4.")
+
+    raw_rotors=(rotors or "").strip()
+    if not raw_rotors or raw_rotors.upper()=="AUTO":
+        rotor_names=["BETA","I","II","III"] if model=="M4" else ["I","II","III"]
+    else:
+        rotor_names=[x.upper() for x in re.findall(r"[A-Za-z_]+",raw_rotors)]
+
+    count=len(rotor_names)
+    if count not in {3,4}:
+        raise ValueError("Enigma needs 3 rotors for I/M3 or 4 rotors for M4.")
+
+    raw_reflector=(reflector or "").strip().upper()
+    if not raw_reflector or raw_reflector=="AUTO":
+        reflector_name="B_THIN" if model=="M4" else "B"
+    else:
+        reflector_name=raw_reflector
+
+    ring_values=parse_int_list(rings,count,1)
+
+    pos=letters_only(positions or "")
+    if not pos:
+        pos="A"*count
+    elif len(pos)==1 and count>1:
+        pos=pos*count
+    elif len(pos)!=count:
+        raise ValueError(
+            f"This setup needs {count} rotor positions. Use one letter for every rotor "
+            f"or provide exactly {count} letters."
+        )
+
+    return model,rotor_names,reflector_name,ring_values,pos
+
+
+class EnigmaMachine:
+    def __init__(self,model:str,rotor_names:list[str],reflector:str,rings:list[int],positions:str,plugboard:str=""):
+        model=model.upper(); rotor_names=[r.upper() for r in rotor_names]; positions=letters_only(positions)
+        if model=="I":
+            if len(rotor_names)!=3 or any(r not in {"I","II","III","IV","V"} for r in rotor_names): raise ValueError("Enigma I needs 3 rotors from I-V.")
+            if reflector not in {"B","C"}: raise ValueError("Enigma I reflector must be B or C.")
+        elif model=="M3":
+            if len(rotor_names)!=3 or any(r not in {"I","II","III","IV","V","VI","VII","VIII"} for r in rotor_names): raise ValueError("M3 needs 3 rotors from I-VIII.")
+            if reflector not in {"B","C"}: raise ValueError("M3 reflector must be B or C.")
+        elif model=="M4":
+            if len(rotor_names)!=4 or rotor_names[0] not in {"BETA","GAMMA"} or any(r not in {"I","II","III","IV","V","VI","VII","VIII"} for r in rotor_names[1:]): raise ValueError("M4 needs BETA/GAMMA plus 3 rotors I-VIII.")
+            if reflector not in {"B_THIN","C_THIN"}: raise ValueError("M4 needs B_THIN or C_THIN reflector.")
+        else: raise ValueError("Model must be I, M3 or M4.")
+        if len(rings)!=len(rotor_names) or len(positions)!=len(rotor_names): raise ValueError("Rings/positions count must match rotor count.")
+        self.model=model; self.rotors=[EnigmaRotor(n,p,r) for n,p,r in zip(rotor_names,positions,rings)]; self.reflector=ENIGMA_REFLECTORS[reflector]; self.plug=parse_plugboard(plugboard)
+    def step_rotors(self):
+        moving=self.rotors[-3:]; left,middle,right=moving
+        middle_notch=middle.at_notch(); right_notch=right.at_notch()
+        if middle_notch: left.step()
+        if middle_notch or right_notch: middle.step()
+        right.step()
+    def transform(self,text:str)->str:
+        out=[]
+        for ch in text:
+            if not is_ascii_letter(ch): out.append(ch); continue
+            self.step_rotors(); x=ord(self.plug[ch.upper()])-65
+            for rotor in reversed(self.rotors): x=rotor.forward(x)
+            x=ord(self.reflector[x])-65
+            for rotor in self.rotors: x=rotor.reverse(x)
+            value=self.plug[chr(65+x)]; out.append(value.lower() if ch.islower() else value)
+        return "".join(out)
+
+
+@classical_machines.command(name="enigma", description="Enigma I/M3/M4 simulation; encryption and decryption are reciprocal.")
+async def m_enigma(i:discord.Interaction,text:str=DEFAULT_CIPHER_TEXT,model:str="M3",rotors:str="AUTO",reflector:str="AUTO",rings:str="",positions:str="",plugboard:str=""):
+    try:
+        model_name,rotor_names,reflector_name,ring_values,pos=normalize_enigma_defaults(model,rotors,reflector,rings,positions)
+        machine=EnigmaMachine(model_name,rotor_names,reflector_name,ring_values,pos,plugboard)
+        result=machine.transform(text)
+    except ValueError as e:
+        await routed_send(i, str(e), ephemeral=True)
+        return
+    await send_text_result(i,result)
+
+
+# ---------- M-209 ----------
+M209_WHEELS=["ABCDEFGHIJKLMNOPQRSTUVWXYZ","ABCDEFGHIJKLMNOPQRSTUVXYZ","ABCDEFGHIJKLMNOPQRSTUVX","ABCDEFGHIJKLMNOPQRSTU","ABCDEFGHIJKLMNOPQRS","ABCDEFGHIJKLMNOPQ"]
+M209_ACTIVE_OFFSETS=[15,14,13,12,11,10]
+
+
+def parse_m209_pins(text:str)->list[set[str]]:
+    groups=[g.strip().upper() for g in text.split("|")]
+    if len(groups)!=6: raise ValueError("Pins must contain six groups separated by |.")
+    result=[]
+    for alpha,group in zip(M209_WHEELS,groups):
+        active={c for c in group if c in alpha}; result.append(active)
+    return result
+
+
+def parse_m209_lugs(text:str)->list[tuple[int,int]]:
+    bars=[]
+    for token in re.split(r"[;,\s]+",text.strip()):
+        if not token: continue
+        m=re.fullmatch(r"([0-6])-([0-6])(?:\*(\d+))?",token)
+        if not m: raise ValueError(f"Invalid lug token: {token}")
+        pair=(int(m.group(1)),int(m.group(2))); bars.extend([pair]*int(m.group(3) or 1))
+    if len(bars)!=27: raise ValueError(f"M-209 requires exactly 27 lug bars; got {len(bars)}.")
+    return bars
+
+
+class M209Machine:
+    def __init__(self,pins_text:str,lugs_text:str,key:str):
+        self.pins=parse_m209_pins(pins_text); self.lugs=parse_m209_lugs(lugs_text); key=letters_only(key)
+        if len(key)!=6: raise ValueError("M-209 starting key must contain 6 letters.")
+        self.pos=[]
+        for alpha,ch in zip(M209_WHEELS,key):
+            if ch not in alpha: raise ValueError(f"Starting letter {ch} is not present on its wheel.")
+            self.pos.append(alpha.index(ch))
+    def active(self,index:int)->bool:
+        alpha=M209_WHEELS[index]; letter=alpha[(self.pos[index]+M209_ACTIVE_OFFSETS[index])%len(alpha)]; return letter in self.pins[index]
+    def displacement(self)->int:
+        active=[self.active(i) for i in range(6)]; total=0
+        for a,b in self.lugs:
+            engages=(a and active[a-1]) or (b and active[b-1])
+            if engages: total+=1
+        return total
+    def step(self):
+        for i,alpha in enumerate(M209_WHEELS): self.pos[i]=(self.pos[i]+1)%len(alpha)
+    def transform(self,text:str,spaces_as_z:bool=False,group_five:bool=False)->str:
+        clean=text.upper().replace(" ","Z") if spaces_as_z else text.upper(); out=[]
+        for ch in clean:
+            if ch not in ALPHABET:
+                if not group_five: out.append(ch)
+                continue
+            p=ord(ch)-65; c=(25-p+self.displacement())%26; out.append(chr(65+c)); self.step()
+        raw="".join(out)
+        if group_five: return " ".join(raw[i:i+5] for i in range(0,len(raw),5))
+        return raw
+
+
+@classical_machines.command(name="m209", description="Hagelin M-209 reciprocal pin-and-lug simulation.")
+async def m_m209(i:discord.Interaction,text:str=DEFAULT_CIPHER_TEXT,pins:str="A|B|C|D|E|F",lugs:str="1-2*5 2-3*5 3-4*5 4-5*4 5-6*4 1-6*4",key:str="AAAAAA",spaces_as_z:bool=False,group_five:bool=False):
+    try: result=M209Machine(pins,lugs,key).transform(text,spaces_as_z,group_five)
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+# ---------- Chaocipher ----------
+CHAOCIPHER_DEFAULT_LEFT="HXUCZVAMDSLKPEFJRIGTWOBNYQ"
+CHAOCIPHER_DEFAULT_RIGHT="PTLNBQDEOYSFAVZKGJRIHWXUMC"
+
+
+def chaocipher_permute(left:str,right:str,index:int)->tuple[str,str]:
+    left=left[index:]+left[:index]; right=right[index:]+right[:index]
+    ch=left[1]; left=left[:1]+left[2:14]+ch+left[14:]
+    right=right[1:]+right[:1]; ch=right[2]; right=right[:2]+right[3:14]+ch+right[14:]
+    return left,right
+
+
+def chaocipher_cipher(text:str,left:str=CHAOCIPHER_DEFAULT_LEFT,right:str=CHAOCIPHER_DEFAULT_RIGHT,decrypt:bool=False)->str:
+    left=left.upper(); right=right.upper()
+    if len(left)!=26 or set(left)!=set(ALPHABET) or len(right)!=26 or set(right)!=set(ALPHABET): raise ValueError("Both Chaocipher alphabets must be A-Z permutations.")
+    out=[]
+    for ch in text:
+        if not is_ascii_letter(ch): out.append(ch); continue
+        index=(left if decrypt else right).index(ch.upper()); value=(right if decrypt else left)[index]; out.append(value.lower() if ch.islower() else value); left,right=chaocipher_permute(left,right,index)
+    return "".join(out)
+
+
+@classical_machines.command(name="chaocipher", description="Chaocipher with continuously permuted alphabets.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def m_chaocipher(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,left:str=CHAOCIPHER_DEFAULT_LEFT,right:str=CHAOCIPHER_DEFAULT_RIGHT):
+    try: result=chaocipher_cipher(text,left,right,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+# ---------- Lorenz SZ40 basic stepping ----------
+LORENZ_LENGTHS=[43,47,51,53,59,37,61,41,31,29,26,23]
+LORENZ_NAMES=["PSI1","PSI2","PSI3","PSI4","PSI5","MU37","MU61","CHI1","CHI2","CHI3","CHI4","CHI5"]
+DEFAULT_LORENZ_PINS="|".join(
+    "".join("1" if (index + wheel) % 3 == 0 else "0" for index in range(length))
+    for wheel,length in enumerate(LORENZ_LENGTHS)
+)
+DEFAULT_LORENZ_POSITIONS=" ".join("1" for _ in LORENZ_LENGTHS)
+ITA2_LETTERS={0:"",1:"E",2:"\n",3:"A",4:" ",5:"S",6:"I",7:"U",8:"\r",9:"D",10:"R",11:"J",12:"N",13:"F",14:"C",15:"K",16:"T",17:"Z",18:"L",19:"W",20:"H",21:"Y",22:"P",23:"Q",24:"O",25:"B",26:"G",27:"",28:"M",29:"X",30:"V",31:""}
+ITA2_FIGURES={0:"",1:"3",2:"\n",3:"-",4:" ",5:"'",6:"8",7:"7",8:"\r",9:"$",10:"4",11:"\a",12:",",13:"!",14:":",15:"(",16:"5",17:'"',18:")",19:"2",20:"#",21:"6",22:"0",23:"1",24:"9",25:"?",26:"&",27:"",28:".",29:"/",30:";",31:""}
+LTRS=31; FIGS=27
+ITA2_ENCODE_LETTERS={v:k for k,v in ITA2_LETTERS.items() if v}; ITA2_ENCODE_FIGURES={v:k for k,v in ITA2_FIGURES.items() if v}
+
+
+def ita2_encode(text:str)->list[int]:
+    mode="L"; out=[]
+    for ch in text.upper():
+        if ch in ITA2_ENCODE_LETTERS:
+            if mode!="L": out.append(LTRS); mode="L"
+            out.append(ITA2_ENCODE_LETTERS[ch])
+        elif ch in ITA2_ENCODE_FIGURES:
+            if mode!="F": out.append(FIGS); mode="F"
+            out.append(ITA2_ENCODE_FIGURES[ch])
+    return out
+
+
+def ita2_decode(values:list[int])->str:
+    mode="L"; out=[]
+    for v in values:
+        if v==LTRS: mode="L"; continue
+        if v==FIGS: mode="F"; continue
+        out.append((ITA2_LETTERS if mode=="L" else ITA2_FIGURES).get(v,""))
+    return "".join(out)
+
+
+def parse_lorenz_pins(text:str)->list[list[int]]:
+    groups=[g.strip() for g in text.split("|")]
+    if len(groups)!=12: raise ValueError("Lorenz pins require 12 groups separated by |.")
+    result=[]
+    for name,length,group in zip(LORENZ_NAMES,LORENZ_LENGTHS,groups):
+        filtered=[1 if c in "xX1" else 0 for c in group if c in "xX1.0"]
+        if len(filtered)!=length: raise ValueError(f"{name} requires exactly {length} pin positions.")
+        result.append(filtered)
+    return result
+
+
+class LorenzSZ40:
+    def __init__(self,pins_text:str,positions:str):
+        self.pins=parse_lorenz_pins(pins_text)
+        vals=[int(x) for x in re.findall(r"\d+",str(positions or ""))]
+        if not vals:
+            vals=[1]*12
+        elif len(vals)==1:
+            vals=vals*12
+        elif len(vals)!=12:
+            raise ValueError(
+                f"Lorenz uses 12 wheel positions; {len(vals)} were supplied. "
+                "Use one number for every wheel or provide all 12 positions."
+            )
+        self.pos=[]
+        for v,length in zip(vals,LORENZ_LENGTHS):
+            if not 1<=v<=length: raise ValueError("Lorenz position outside wheel length.")
+            self.pos.append(v-1)
+    def key_value(self)->int:
+        value=0
+        for bit in range(5): value|=((self.pins[bit][self.pos[bit]]^self.pins[7+bit][self.pos[7+bit]])<<bit)
+        return value
+    def step(self):
+        mu37_active=self.pins[5][self.pos[5]]; mu61_active=self.pins[6][self.pos[6]]
+        for i in range(7,12): self.pos[i]=(self.pos[i]+1)%LORENZ_LENGTHS[i]
+        self.pos[6]=(self.pos[6]+1)%LORENZ_LENGTHS[6]
+        if mu61_active: self.pos[5]=(self.pos[5]+1)%LORENZ_LENGTHS[5]
+        if mu37_active:
+            for i in range(5): self.pos[i]=(self.pos[i]+1)%LORENZ_LENGTHS[i]
+    def crypt_values(self,values:list[int])->list[int]:
+        out=[]
+        for value in values: out.append(value^self.key_value()); self.step()
+        return out
+
+
+def lorenz_encrypt(text:str,pins:str,positions:str)->str:
+    values=LorenzSZ40(pins,positions).crypt_values(ita2_encode(text)); return " ".join(f"{v:02X}" for v in values)
+
+
+def lorenz_decrypt(text:str,pins:str,positions:str)->str:
+    tokens=re.findall(r"[0-9A-Fa-f]{2}",text); values=[int(t,16) for t in tokens]
+    if any(v>31 for v in values): raise ValueError("Lorenz ciphertext values must be 00-1F.")
+    return ita2_decode(LorenzSZ40(pins,positions).crypt_values(values))
+
+
+@classical_machines.command(name="lorenz_encrypt", description="Lorenz SZ40 basic stepping: plaintext to 5-bit hex ciphertext.")
+async def m_lorenz_enc(i:discord.Interaction,text:str=DEFAULT_CIPHER_TEXT,pins:str=DEFAULT_LORENZ_PINS,positions:str=DEFAULT_LORENZ_POSITIONS):
+    try: result=lorenz_encrypt(text,pins,positions)
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_machines.command(name="lorenz_decrypt", description="Lorenz SZ40 basic stepping: 5-bit hex ciphertext to plaintext.")
+async def m_lorenz_dec(i:discord.Interaction,text:str="00 00 00 00 00",pins:str=DEFAULT_LORENZ_PINS,positions:str=DEFAULT_LORENZ_POSITIONS):
+    try: result=lorenz_decrypt(text,pins,positions)
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+# ---------- Typex configurable core ----------
+class TypexRotor:
+    def __init__(self,wiring:str,position:str="A",ring:str="A",notches:str="",reversed_insert:bool=False):
+        wiring=wiring.upper()
+        if len(wiring)!=26 or set(wiring)!=set(ALPHABET): raise ValueError("Typex rotor wiring must be an A-Z permutation.")
+        if reversed_insert: wiring=wiring[::-1].translate(str.maketrans(ALPHABET,ALPHABET[::-1]))
+        self.wiring=wiring; self.inverse="".join(chr(65+wiring.index(chr(65+i))) for i in range(26)); self.position=ALPHABET.index(position.upper()); self.ring=ALPHABET.index(ring.upper()); self.notches=set(letters_only(notches))
+    def at_notch(self): return chr(65+self.position) in self.notches
+    def step(self): self.position=(self.position+1)%26
+    def forward(self,x): s=(x+self.position-self.ring)%26; m=ord(self.wiring[s])-65; return (m-self.position+self.ring)%26
+    def reverse(self,x): s=(x+self.position-self.ring)%26; m=ord(self.inverse[s])-65; return (m-self.position+self.ring)%26
+
+
+def parse_typex_rotors(text:str,positions:str,rings:str,reversed_mask:str)->list[TypexRotor]:
+    specs=[x.strip() for x in text.split("|") if x.strip()]
+    positions=letters_only(positions); rings=letters_only(rings)
+    if len(specs)!=5 or len(positions)!=5 or len(rings)!=5 or len(reversed_mask)!=5 or set(reversed_mask)-{"0","1"}: raise ValueError("Typex requires five rotors, five positions/rings, and a 5-bit reversed mask.")
+    rotors=[]
+    for idx,spec in enumerate(specs):
+        if "<" in spec: wiring,notches=spec.split("<",1)
+        else: wiring,notches=spec,""
+        rotors.append(TypexRotor(wiring.strip(),positions[idx],rings[idx],notches.strip(),reversed_mask[idx]=="1"))
+    return rotors
+
+
+def typex_reflector(pairs:str)->dict[str,str]:
+    mapping=parse_plugboard(pairs)
+    if any(mapping[c]==c for c in ALPHABET): raise ValueError("Typex reflector must contain exactly 13 pairs.")
+    return mapping
+
+
+class TypexMachine:
+    def __init__(self,rotors_text:str,positions:str,rings:str,reversed_mask:str,reflector_pairs:str,plugboard_alphabet:str=ALPHABET):
+        self.rotors=parse_typex_rotors(rotors_text,positions,rings,reversed_mask); self.reflector=typex_reflector(reflector_pairs); self.plug=plugboard_alphabet.upper()
+        if len(self.plug)!=26 or set(self.plug)!=set(ALPHABET): raise ValueError("Typex plugboard must be a 26-letter permutation.")
+        self.plug_inv="".join(chr(65+self.plug.index(chr(65+i))) for i in range(26))
+    def step(self):
+        # Configurable Mark-22-style core: rotors 0-2 moving, rotor 2 fast; 3-4 static.
+        fast=self.rotors[2]; middle=self.rotors[1]; slow=self.rotors[0]; middle_turn=fast.at_notch(); slow_turn=middle.at_notch()
+        fast.step()
+        if middle_turn: middle.step()
+        if slow_turn and middle_turn: slow.step()
+    def transform(self,text:str)->str:
+        out=[]
+        for ch in text:
+            if not is_ascii_letter(ch): out.append(ch); continue
+            self.step(); x=ord(self.plug[ord(ch.upper())-65])-65
+            for rotor in reversed(self.rotors): x=rotor.forward(x)
+            x=ord(self.reflector[chr(65+x)])-65
+            for rotor in self.rotors: x=rotor.reverse(x)
+            value=self.plug_inv[x]; out.append(value.lower() if ch.islower() else value)
+        return "".join(out)
+
+
+@classical_machines.command(name="typex", description="Configurable Typex-style five-rotor reciprocal simulation.")
+async def m_typex(i:discord.Interaction,text:str=DEFAULT_CIPHER_TEXT,rotors:str=DEFAULT_TYPEX_ROTORS,positions:str="AAAAA",rings:str="AAAAA",reversed_mask:str="00000",reflector:str="AZ BY CX DW EV FU GT HS IR JQ KP LO MN",plugboard:str=ALPHABET):
+    try: result=TypexMachine(rotors,positions,rings,reversed_mask,reflector,plugboard).transform(text)
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+# ---------- PURPLE configurable structural model ----------
+
+def purple_validate_split(sixes:str)->tuple[str,str]:
+    sixes=letters_only(sixes)
+    if len(sixes)!=6 or len(set(sixes))!=6: raise ValueError("PURPLE sixes alphabet must contain exactly six unique A-Z letters.")
+    twenties="".join(c for c in ALPHABET if c not in sixes); return sixes,twenties
+
+
+def purple_parse_switch_table(text:str,size:int,name:str)->list[list[int]]:
+    base="ABCDEF" if size==6 else "ABCDEFGHIJKLMNOPQRST"; tables=[x.strip().upper() for x in text.split("/") if x.strip()]
+    if len(tables)!=25: raise ValueError(f"{name} requires exactly 25 switch positions.")
+    result=[]
+    for n,w in enumerate(tables,1):
+        if len(w)!=size or set(w)!=set(base): raise ValueError(f"{name} position {n} must be a permutation of {base}.")
+        result.append([base.index(c) for c in w])
+    return result
+
+
+class PurpleSwitch:
+    def __init__(self,table:list[list[int]],position:int=1):
+        if not 1<=position<=25: raise ValueError("PURPLE positions must be 1-25.")
+        self.table=table; self.position=position-1; self.inverse=[]
+        for wiring in table:
+            inv=[0]*len(wiring)
+            for source,target in enumerate(wiring): inv[target]=source
+            self.inverse.append(inv)
+    def forward(self,value): return self.table[self.position][value]
+    def reverse(self,value): return self.inverse[self.position][value]
+    def step(self): old=self.position; self.position=(self.position+1)%25; return old==24
+
+
+class PurpleMachine:
+    def __init__(self,six_letters:str,six_table,twenty_tables,six_position:int,twenty_positions:tuple[int,int,int],step_order:str):
+        self.sixes,self.twenties=purple_validate_split(six_letters); self.six=PurpleSwitch(six_table,six_position); self.twenty=[PurpleSwitch(twenty_tables[i],twenty_positions[i]) for i in range(3)]
+        if sorted(step_order)!=["1","2","3"]: raise ValueError("step_order must be a permutation such as 123, 231, or 312.")
+        self.fast,self.medium,self.slow=[int(c)-1 for c in step_order]
+    def step(self):
+        self.six.step(); wrapped=self.twenty[self.fast].step()
+        if wrapped:
+            wrapped2=self.twenty[self.medium].step()
+            if wrapped2: self.twenty[self.slow].step()
+    def transform(self,text:str,decrypt:bool=False)->str:
+        out=[]
+        for ch in text:
+            upper=ch.upper()
+            if upper not in ALPHABET: out.append(ch); continue
+            if upper in self.sixes:
+                idx=self.sixes.index(upper); mapped=self.six.reverse(idx) if decrypt else self.six.forward(idx); value=self.sixes[mapped]
+            else:
+                value_idx=self.twenties.index(upper)
+                sequence=reversed(self.twenty) if decrypt else self.twenty
+                for switch in sequence: value_idx=switch.reverse(value_idx) if decrypt else switch.forward(value_idx)
+                value=self.twenties[value_idx]
+            out.append(value.lower() if ch.islower() else value); self.step()
+        return "".join(out)
+
+
+@classical_machines.command(name="purple", description="Configurable structural PURPLE/Type-B 6/20 stepping-switch simulation.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def m_purple(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,six_letters:str="AEIOUY",six_table:str=DEFAULT_PURPLE_SIX_TABLE,switch1:str=DEFAULT_PURPLE_TWENTY_1,switch2:str=DEFAULT_PURPLE_TWENTY_2,switch3:str=DEFAULT_PURPLE_TWENTY_3,six_position:app_commands.Range[int,1,25]=1,position1:app_commands.Range[int,1,25]=1,position2:app_commands.Range[int,1,25]=1,position3:app_commands.Range[int,1,25]=1,step_order:str="123"):
+    try:
+        st=purple_parse_switch_table(six_table,6,"Sixes switch"); t=[purple_parse_switch_table(switch1,20,"Twenties switch 1"),purple_parse_switch_table(switch2,20,"Twenties switch 2"),purple_parse_switch_table(switch3,20,"Twenties switch 3")]; result=PurpleMachine(six_letters,st,t,six_position,(position1,position2,position3),step_order).transform(text,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+@classical_machines.command(name="purple_random_table", description="Generate a valid random PURPLE-style test switch table (not historical wiring).")
+@app_commands.choices(size=[app_commands.Choice(name="Sixes switch",value=6),app_commands.Choice(name="Twenties switch",value=20)])
+async def m_purple_random(i:discord.Interaction,size:int=6):
+    base=list("ABCDEF" if size==6 else "ABCDEFGHIJKLMNOPQRST"); rng=secrets.SystemRandom(); tables=[]
+    for _ in range(25):
+        w=base[:]; rng.shuffle(w); tables.append("".join(w))
+    await send_text_result(i,"/".join(tables),filename="purple_test_table.txt")
+
+
+
+# ---------- SIGABA / ECM Mark II configurable structural model ----------
+class SigabaRotor26:
+    def __init__(self,wiring:str,position:str="A",reversed_insert:bool=False):
+        wiring=wiring.upper()
+        if len(wiring)!=26 or set(wiring)!=set(ALPHABET): raise ValueError("SIGABA 26-contact rotor wiring must be an A-Z permutation.")
+        if len(position)!=1 or position.upper() not in ALPHABET: raise ValueError("SIGABA rotor position must be A-Z.")
+        if reversed_insert:
+            # Effective reversed insertion: reverse both contact order and mapping orientation.
+            transform=str.maketrans(ALPHABET,ALPHABET[::-1]); wiring=wiring[::-1].translate(transform)
+        self.wiring=wiring; self.inverse="".join(chr(65+wiring.index(chr(65+i))) for i in range(26)); self.position=ALPHABET.index(position.upper())
+    def step(self): self.position=(self.position+1)%26
+    def forward(self,value:int)->int:
+        shifted=(value+self.position)%26; mapped=ord(self.wiring[shifted])-65; return (mapped-self.position)%26
+    def reverse(self,value:int)->int:
+        shifted=(value+self.position)%26; mapped=ord(self.inverse[shifted])-65; return (mapped-self.position)%26
+
+
+class SigabaIndexRotor:
+    def __init__(self,wiring:str,position:int=0):
+        if len(wiring)!=10 or set(wiring)!=set("0123456789"): raise ValueError("SIGABA index rotor wiring must be a permutation of 0123456789.")
+        if not 0<=position<=9: raise ValueError("Index rotor position must be 0-9.")
+        self.wiring=[int(c) for c in wiring]; self.position=position
+    def forward(self,value:int)->int:
+        shifted=(value+self.position)%10; mapped=self.wiring[shifted]; return (mapped-self.position)%10
+
+
+def parse_sigaba_26_rotors(text:str,positions:str,reversed_mask:str="00000")->list[SigabaRotor26]:
+    wirings=[x.strip().upper() for x in text.split("|") if x.strip()]; positions=letters_only(positions)
+    if len(wirings)!=5 or len(positions)!=5 or len(reversed_mask)!=5 or set(reversed_mask)-{"0","1"}: raise ValueError("SIGABA requires 5 wirings, 5 positions, and a 5-bit reversed mask.")
+    return [SigabaRotor26(wirings[i],positions[i],reversed_mask[i]=="1") for i in range(5)]
+
+
+def parse_sigaba_index_rotors(text:str,positions:str="00000")->list[SigabaIndexRotor]:
+    wirings=[x.strip() for x in text.split("|") if x.strip()]
+    digits="".join(c for c in positions if c.isdigit())
+    if len(wirings)!=5 or len(digits)!=5: raise ValueError("SIGABA requires 5 index wirings and 5 index positions.")
+    return [SigabaIndexRotor(wirings[i],int(digits[i])) for i in range(5)]
+
+
+def parse_sigaba_bundles(text:str)->list[int]:
+    digits=[int(c) for c in text if c.isdigit()]
+    if len(digits)!=26 or any(d>9 for d in digits): raise ValueError("control_bundles must contain exactly 26 digits 0-9, one for A-Z.")
+    return digits
+
+
+class SigabaMachine:
+    def __init__(self,cipher_wirings:str,cipher_positions:str,control_wirings:str,control_positions:str,index_wirings:str,index_positions:str,control_bundles:str,control_inputs:str="FGHI",cipher_reverse:str="00000",control_reverse:str="00000"):
+        self.cipher=parse_sigaba_26_rotors(cipher_wirings,cipher_positions,cipher_reverse); self.control=parse_sigaba_26_rotors(control_wirings,control_positions,control_reverse); self.index=parse_sigaba_index_rotors(index_wirings,index_positions); self.bundles=parse_sigaba_bundles(control_bundles); self.control_inputs=letters_only(control_inputs)
+        if len(self.control_inputs)!=4: raise ValueError("control_inputs must contain exactly four A-Z letters.")
+        self.counter=0
+    def control_signal(self,letter:str)->int:
+        value=ord(letter)-65
+        for rotor in self.control: value=rotor.forward(value)
+        return value
+    def index_signal(self,value:int)->int:
+        for rotor in self.index: value=rotor.forward(value)
+        return value
+    def cipher_step_mask(self)->set[int]:
+        active=set()
+        for letter in self.control_inputs:
+            line=self.bundles[self.control_signal(letter)]; line=self.index_signal(line); active.add(line//2)
+        return {x for x in active if 0<=x<5}
+    def step_cipher(self):
+        for idx in self.cipher_step_mask(): self.cipher[idx].step()
+    def step_control(self):
+        self.counter+=1; self.control[2].step()
+        if self.counter%26==0: self.control[3].step()
+        if self.counter%(26*26)==0: self.control[1].step()
+    def transform(self,text:str,decrypt:bool=False)->str:
+        out=[]
+        for ch in text:
+            if not is_ascii_letter(ch): out.append(ch); continue
+            self.step_cipher(); value=ord(ch.upper())-65
+            if decrypt:
+                for rotor in self.cipher: value=rotor.reverse(value)
+            else:
+                for rotor in reversed(self.cipher): value=rotor.forward(value)
+            result=chr(65+value); out.append(result.lower() if ch.islower() else result); self.step_control()
+        return "".join(out)
+
+
+@classical_machines.command(name="sigaba", description="Configurable structural SIGABA/ECM-II simulation; explicit rotor and bundle wiring required.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def m_sigaba(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,cipher_wirings:str=DEFAULT_SIGABA_CIPHER_ROTORS,cipher_positions:str="AAAAA",control_wirings:str=DEFAULT_SIGABA_CONTROL_ROTORS,control_positions:str="AAAAA",index_wirings:str=DEFAULT_SIGABA_INDEX_ROTORS,index_positions:str="00000",control_bundles:str=DEFAULT_SIGABA_BUNDLES,control_inputs:str="FGHI"):
+    try: result=SigabaMachine(cipher_wirings,cipher_positions,control_wirings,control_positions,index_wirings,index_positions,control_bundles,control_inputs).transform(text,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+# ---------- additional classical systems ----------
+
+def gromark_running_key(primer:str,length:int)->list[int]:
+    digits=[int(c) for c in primer if c.isdigit()]
+    if len(digits)<2: raise ValueError("Primer must contain at least two digits.")
+    idx=0
+    while len(digits)<length:
+        digits.append((digits[idx]+digits[idx+1])%10); idx+=1
+    return digits[:length]
+
+
+def gromark_mixed_alphabet(keyword:str)->str:
+    key=""
+    for c in letters_only(keyword):
+        if c not in key: key+=c
+    if not key: raise ValueError("Keyword required.")
+    keyed=keyed_alphabet(ALPHABET,key); width=len(key); rows=[keyed[i:i+width] for i in range(0,26,width)]; order=sorted(range(width),key=lambda i:(key[i],i)); out=[]
+    for col in order:
+        for row in rows:
+            if col<len(row): out.append(row[col])
+    return "".join(out)
+
+
+def gromark_cipher(text:str,keyword:str,primer:str,decrypt:bool=False)->str:
+    mixed=gromark_mixed_alphabet(keyword); count=sum(is_ascii_letter(c) for c in text); running=gromark_running_key(primer,count); out=[]; idx=0
+    for ch in text:
+        if not is_ascii_letter(ch): out.append(ch); continue
+        d=running[idx]
+        if decrypt: value=ALPHABET[(mixed.index(ch.upper())-d)%26]
+        else: value=mixed[(ord(ch.upper())-65+d)%26]
+        out.append(value.lower() if ch.islower() else value); idx+=1
+    return "".join(out)
+
+
+def periodic_gromark_cipher(text:str,keyword:str,primer:str="",decrypt:bool=False)->str:
+    key=letters_only(keyword)
+    if not key: raise ValueError("Keyword required.")
+    mixed=gromark_mixed_alphabet(key)
+    if not primer:
+        ranks=stable_keyword_ranks(key)
+        if any(x>9 for x in ranks): raise ValueError("Automatic primer supports keywords up to 9 letters; provide an explicit numeric primer.")
+        primer="".join(str(x) for x in ranks)
+    running=gromark_running_key(primer,sum(is_ascii_letter(c) for c in text)); out=[]; idx=0
+    for ch in text:
+        if not is_ascii_letter(ch): out.append(ch); continue
+        indicator=key[(idx//len(key))%len(key)]; shift=mixed.index(indicator); shifted=mixed[shift:]+mixed[:shift]; d=running[idx]
+        if decrypt: value=ALPHABET[(shifted.index(ch.upper())-d)%26]
+        else: value=shifted[(ord(ch.upper())-65+d)%26]
+        out.append(value.lower() if ch.islower() else value); idx+=1
+    return "".join(out)
+
+
+@classical_poly.command(name="gromark", description="Gromark mixed-alphabet running-key cipher.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_gromark(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,keyword:str="SECRET",primer:str="31415"):
+    try: result=gromark_cipher(text,keyword,primer,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+@classical_poly.command(name="periodic_gromark", description="Periodic Gromark cipher.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_periodic_gromark(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,keyword:str="SECRET",primer:str=""):
+    try: result=periodic_gromark_cipher(text,keyword,primer,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+def nihilist_cipher(text:str,square_key:str,numeric_key:str,decrypt:bool=False)->str:
+    square=keyed_square25(square_key); key_letters=letters_only(numeric_key).replace("J","I")
+    # Allow a word key; numeric keys are also accepted as two-digit coordinates separated by spaces.
+    if re.search(r"\d",numeric_key):
+        keynums=[int(x) for x in re.findall(r"[1-5]{2}",numeric_key)]
+    else:
+        keynums=[]
+        for c in key_letters:
+            r,col=divmod(square.index(c),5); keynums.append((r+1)*10+(col+1))
+    if not keynums: raise ValueError("Nihilist key required.")
+    if decrypt:
+        nums=[int(x) for x in re.findall(r"\d+",text)]; out=[]
+        for idx,num in enumerate(nums):
+            coord=num-keynums[idx%len(keynums)]; r,c=divmod(coord,10)
+            if not 1<=r<=5 or not 1<=c<=5: raise ValueError("Ciphertext/key combination produces an invalid Polybius coordinate.")
+            out.append(square[(r-1)*5+c-1])
+        return "".join(out)
+    out=[]
+    for idx,ch in enumerate(letters_only(text).replace("J","I")):
+        r,c=divmod(square.index(ch),5); out.append(str((r+1)*10+(c+1)+keynums[idx%len(keynums)]))
+    return " ".join(out)
+
+
+@classical_fractionation.command(name="nihilist", description="Nihilist cipher using a keyed Polybius square and repeated key.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_nihilist(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,square_key:str="ZEBRAS",numeric_key:str="CIPHER"):
+    try: result=nihilist_cipher(text,square_key,numeric_key,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+def fractionated_morse_cipher(text:str,key:str,decrypt:bool=False)->str:
+    alphabet=keyed_alphabet(ALPHABET,key); trigrams=[a+b+c for a in ".-x" for b in ".-x" for c in ".-x"][:26]; enc={tri:alphabet[i] for i,tri in enumerate(trigrams)}; dec={v:k for k,v in enc.items()}
+    if decrypt:
+        stream="".join(dec[c] for c in letters_only(text) if c in dec).rstrip("x")
+        return morse_stream_to_plaintext(stream)
+    stream=plaintext_to_morse_stream(text)
+    while len(stream)%3: stream+="x"
+    return "".join(enc[stream[i:i+3]] for i in range(0,len(stream),3))
+
+
+@classical_fractionation.command(name="fractionated_morse", description="Fractionated Morse with a keyed alphabet.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_frac_morse(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="SECRET"):
+    try: result=fractionated_morse_cipher(text,key,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+def straddling_board(key:str,row_digits:str="27"):
+    keyalpha=keyed_alphabet(ALPHABET,key); digits="".join(c for c in row_digits if c.isdigit())
+    if len(digits)!=2 or digits[0]==digits[1]: raise ValueError("row_digits must contain two distinct digits.")
+    singles=[str(d) for d in range(10) if str(d) not in digits]; codes=singles+[digits[0]+str(d) for d in range(10)]+[digits[1]+str(d) for d in range(10)]
+    enc={ch:codes[i] for i,ch in enumerate(keyalpha)}; return enc,{v:k for k,v in enc.items()}
+
+
+def straddling_cipher(text:str,key:str,row_digits:str="27",decrypt:bool=False)->str:
+    enc,dec=straddling_board(key,row_digits); digits=set(row_digits)
+    if decrypt:
+        clean="".join(c for c in text if c.isdigit()); out=[]; i=0
+        while i<len(clean):
+            code=clean[i:i+2] if clean[i] in digits else clean[i]; i+=len(code)
+            if code not in dec: raise ValueError(f"Invalid checkerboard code: {code}")
+            out.append(dec[code])
+        return "".join(out)
+    return "".join(enc[c] for c in letters_only(text))
+
+
+@classical_fractionation.command(name="straddling", description="Straddling checkerboard substitution.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_straddling(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="SECRET",row_digits:str="27"):
+    try: result=straddling_cipher(text,key,row_digits,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+def amsco_pattern(length:int,width:int,first_size:int=1):
+    sizes=[]; remaining=length; size=first_size
+    while remaining>0:
+        row=[]
+        for _ in range(width):
+            take=min(size,remaining); row.append(take); remaining-=take; size=1 if size==2 else 2
+            if remaining<=0: break
+        sizes.append(row)
+    return sizes
+
+
+def amsco_cipher(text:str,key:str,first_size:int=1,decrypt:bool=False)->str:
+    if first_size not in {1,2}: raise ValueError("first_size must be 1 or 2.")
+    clean_key=letters_only(key); width=len(clean_key)
+    if not width: raise ValueError("Key required.")
+    pattern=amsco_pattern(len(text),width,first_size); order=column_order(clean_key)
+    if not decrypt:
+        cells=[]; pos=0
+        for row in pattern:
+            cr=[]
+            for size in row: cr.append(text[pos:pos+size]); pos+=size
+            cells.append(cr)
+        return "".join(cells[r][c] for c in order for r,row in enumerate(cells) if c<len(row))
+    col_sizes={c:sum(row[c] for row in pattern if c<len(row)) for c in range(width)}; columns={}; pos=0
+    for c in order: columns[c]=text[pos:pos+col_sizes[c]]; pos+=col_sizes[c]
+    offsets={c:0 for c in range(width)}; out=[]
+    for row in pattern:
+        for c,size in enumerate(row): out.append(columns[c][offsets[c]:offsets[c]+size]); offsets[c]+=size
+    return "".join(out)
+
+
+@classical_transposition.command(name="amsco", description="AMSCO alternating-cell transposition.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_amsco(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,key:str="CARGO",first_size:app_commands.Range[int,1,2]=1):
+    try: result=amsco_cipher(text,key,first_size,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+def rotate_coordinate(row:int,col:int,size:int)->tuple[int,int]: return col,size-1-row
+
+def parse_grille_holes(text:str,size:int)->list[tuple[int,int]]:
+    if size<2 or size%2: raise ValueError("Grille size must be even.")
+    holes=[(int(r)-1,int(c)-1) for r,c in re.findall(r"(\d+)\s*,\s*(\d+)",text)]
+    if len(holes)!=size*size//4: raise ValueError(f"A {size}x{size} grille requires {size*size//4} holes.")
+    if any(not(0<=r<size and 0<=c<size) for r,c in holes): raise ValueError("Grille coordinate outside square.")
+    covered=set(); current=holes[:]
+    for _ in range(4):
+        for coord in current:
+            if coord in covered: raise ValueError("Grille rotations overlap.")
+            covered.add(coord)
+        current=[rotate_coordinate(r,c,size) for r,c in current]
+    if len(covered)!=size*size: raise ValueError("Grille does not cover the whole square.")
+    return holes
+
+
+def grille_cipher(text:str,size:int,holes_text:str,decrypt:bool=False)->str:
+    holes=parse_grille_holes(holes_text,size); capacity=size*size
+    if decrypt:
+        if len(text)!=capacity: raise ValueError(f"Ciphertext must contain exactly {capacity} characters.")
+        grid=[list(text[r*size:(r+1)*size]) for r in range(size)]; out=[]; current=holes[:]
+        for _ in range(4):
+            for r,c in sorted(current): out.append(grid[r][c])
+            current=[rotate_coordinate(r,c,size) for r,c in current]
+        return "".join(out)
+    if len(text)>capacity: raise ValueError(f"Maximum plaintext length is {capacity}.")
+    clean=text.ljust(capacity,"X"); grid=[[""]*size for _ in range(size)]; idx=0; current=holes[:]
+    for _ in range(4):
+        for r,c in sorted(current): grid[r][c]=clean[idx]; idx+=1
+        current=[rotate_coordinate(r,c,size) for r,c in current]
+    return "".join("".join(row) for row in grid)
+
+
+@classical_transposition.command(name="grille", description="Rotating grille transposition.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_grille(i:discord.Interaction,action:str="encrypt",text:str="ATTACKATDAWN",size:app_commands.Range[int,2,10]=4,holes:str="1,1 1,2 1,3 2,2"):
+    try: result=grille_cipher(text,size,holes,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+def grandpre_grid(text:str)->str:
+    grid=letters_only(text)
+    if len(grid)!=100: raise ValueError("Grandpre grid must contain exactly 100 letters.")
+    missing=[c for c in ALPHABET if c not in grid]
+    if missing: raise ValueError("Grid is missing letters: "+"".join(missing))
+    return grid
+
+
+def grandpre_cipher(text:str,grid_text:str,decrypt:bool=False)->str:
+    grid=grandpre_grid(grid_text)
+    if decrypt:
+        out=[]
+        for token in text.split():
+            if token=="/": out.append(" "); continue
+            if len(token)!=2 or not token.isdigit(): raise ValueError(f"Invalid coordinate: {token}")
+            r,c=int(token[0]),int(token[1]); out.append(grid[r*10+c])
+        return "".join(out)
+    locations={c:[] for c in ALPHABET}
+    for idx,ch in enumerate(grid): r,c=divmod(idx,10); locations[ch].append(f"{r}{c}")
+    out=[]
+    for ch in text.upper():
+        if ch in ALPHABET: out.append(secrets.choice(locations[ch]))
+        elif ch.isspace(): out.append("/")
+    return " ".join(out)
+
+
+@classical_advanced.command(name="grandpre", description="10x10 Grandpre-style homophonic coordinate cipher.")
+@app_commands.choices(action=ACTION_CHOICES)
+async def c_grandpre(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT_CIPHER_TEXT,grid:str=DEFAULT_GRANDPRE_GRID):
+    try: result=grandpre_cipher(text,grid,action=="decrypt")
+    except ValueError as e: await routed_send(i, str(e), ephemeral=True); return
+    await send_text_result(i,result)
+
+
+# ============================================================
+# SERVER / MODERATION UTILITIES
+# ============================================================
+
+server_tools = app_commands.Group(
+    name="server",
+    description="Server information and moderation utilities.",
+    guild_only=True,
+    allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=False, private_channel=False),
+    allowed_installs=app_commands.AppInstallationType(guild=True, user=False),
+)
+
+
+def require_guild_permission(**required):
+    async def predicate(interaction: discord.Interaction):
+        if interaction.guild is None:
+            raise app_commands.NoPrivateMessage()
+        missing=[name for name,wanted in required.items() if wanted and not getattr(interaction.permissions,name,False)]
+        if missing: raise app_commands.MissingPermissions(missing)
+        return True
+    return app_commands.check(predicate)
+
+
+def ensure_bot_permissions(interaction:discord.Interaction,*names:str)->None:
+    missing=[name for name in names if not getattr(interaction.app_permissions,name,False)]
+    if missing: raise app_commands.BotMissingPermissions(missing)
+
+
+@server_tools.command(name="channelinfo", description="Show information about a channel.")
+async def server_channelinfo(interaction:discord.Interaction,channel:Optional[discord.TextChannel]=None):
+    channel=channel or (interaction.channel if isinstance(interaction.channel,discord.TextChannel) else None)
+    if channel is None: await routed_send(interaction, "Select a text channel.",ephemeral=True); return
+    embed=discord.Embed(title=f"#{channel.name}"); embed.add_field(name="ID",value=str(channel.id)); embed.add_field(name="Category",value=str(channel.category or "None")); embed.add_field(name="Position",value=str(channel.position)); embed.add_field(name="NSFW",value=str(channel.nsfw)); embed.add_field(name="Slowmode",value=f"{channel.slowmode_delay}s"); embed.add_field(name="Created",value=discord.utils.format_dt(channel.created_at,"F"),inline=False)
+    await routed_send(interaction, embed=embed,ephemeral=True)
+
+
+@server_tools.command(name="roleinfo", description="Show information about a role.")
+async def server_roleinfo(interaction:discord.Interaction,role:discord.Role):
+    embed=discord.Embed(title=role.name,color=role.color); embed.add_field(name="ID",value=str(role.id)); embed.add_field(name="Position",value=str(role.position)); embed.add_field(name="Members",value=str(len(role.members))); embed.add_field(name="Mentionable",value=str(role.mentionable)); embed.add_field(name="Hoisted",value=str(role.hoist)); embed.add_field(name="Created",value=discord.utils.format_dt(role.created_at,"F"),inline=False)
+    await routed_send(interaction, embed=embed,ephemeral=True)
+
+
+@server_tools.command(name="server_avatar", description="Show the server icon.")
+async def server_avatar(interaction:discord.Interaction):
+    guild=interaction.guild
+    if guild is None or guild.icon is None: await routed_send(interaction, "This server has no icon.",ephemeral=True); return
+    await routed_send(interaction, guild.icon.url,ephemeral=True)
+
+
+@server_tools.command(name="random_user", description="Choose a random cached member from the server.")
+async def server_random_user(interaction:discord.Interaction):
+    guild=interaction.guild
+    if guild is None: await routed_send(interaction, "Server only.",ephemeral=True); return
+    members=[m for m in guild.members if not m.bot]
+    if not members:
+        await routed_send(interaction, "No cached non-bot members are available. Enable Server Members Intent for reliable results.",ephemeral=True); return
+    await routed_send(interaction, secrets.choice(members).mention)
+
+
+@server_tools.command(name="slowmode", description="Set slowmode for a text channel.")
+@require_guild_permission(manage_channels=True)
+async def server_slowmode(interaction:discord.Interaction,seconds:app_commands.Range[int,0,21600],channel:Optional[discord.TextChannel]=None):
+    channel=channel or (interaction.channel if isinstance(interaction.channel,discord.TextChannel) else None)
+    if channel is None: await routed_send(interaction, "Select a text channel.",ephemeral=True); return
+    ensure_bot_permissions(interaction,"manage_channels"); await channel.edit(slowmode_delay=seconds,reason=f"Requested by {interaction.user}"); await routed_send(interaction, f"Slowmode set to {seconds}s in {channel.mention}.",ephemeral=True)
+
+
+async def save_lock_state_if_absent(guild_id:int, channel_id:int, state:Optional[bool]) -> bool:
+    """Save the original overwrite once so repeated locks cannot destroy it."""
+    encoded = None if state is None else int(state)
+    async with aiosqlite.connect(DATABASE) as db:
+        cursor = await db.execute(
+            "INSERT OR IGNORE INTO channel_lock_state(guild_id,channel_id,send_messages_state) VALUES (?,?,?)",
+            (guild_id, channel_id, encoded),
+        )
+        await db.commit()
+        return cursor.rowcount == 1
+
+
+async def get_lock_state(guild_id:int, channel_id:int) -> tuple[bool, Optional[bool]]:
+    async with aiosqlite.connect(DATABASE) as db:
+        row = await (await db.execute(
+            "SELECT send_messages_state FROM channel_lock_state WHERE guild_id=? AND channel_id=?",
+            (guild_id, channel_id),
+        )).fetchone()
+    if row is None:
+        return False, None
+    return True, None if row[0] is None else bool(row[0])
+
+
+async def delete_lock_state(guild_id:int, channel_id:int) -> None:
+    async with aiosqlite.connect(DATABASE) as db:
+        await db.execute(
+            "DELETE FROM channel_lock_state WHERE guild_id=? AND channel_id=?",
+            (guild_id, channel_id),
+        )
+        await db.commit()
+
+
+@server_tools.command(name="lock", description="Prevent @everyone from sending messages in a text channel.")
+@require_guild_permission(manage_channels=True)
+async def server_lock(interaction:discord.Interaction,channel:Optional[discord.TextChannel]=None):
+    guild=interaction.guild; channel=channel or (interaction.channel if isinstance(interaction.channel,discord.TextChannel) else None)
+    if guild is None or channel is None: await routed_send(interaction, "Select a text channel.",ephemeral=True); return
+    ensure_bot_permissions(interaction,"manage_channels")
+    overwrite = channel.overwrites_for(guild.default_role)
+    inserted = await save_lock_state_if_absent(guild.id, channel.id, overwrite.send_messages)
+    try:
+        overwrite.send_messages = False
+        await channel.set_permissions(guild.default_role, overwrite=overwrite, reason=f"Locked by {interaction.user}")
+    except Exception:
+        if inserted:
+            await delete_lock_state(guild.id, channel.id)
+        raise
+    await routed_send(interaction, f"Locked {channel.mention}.",ephemeral=True)
+
+
+@server_tools.command(name="unlock", description="Restore @everyone's previous send-messages state.")
+@require_guild_permission(manage_channels=True)
+async def server_unlock(interaction:discord.Interaction,channel:Optional[discord.TextChannel]=None):
+    guild=interaction.guild; channel=channel or (interaction.channel if isinstance(interaction.channel,discord.TextChannel) else None)
+    if guild is None or channel is None: await routed_send(interaction, "Select a text channel.",ephemeral=True); return
+    ensure_bot_permissions(interaction,"manage_channels")
+    found, previous = await get_lock_state(guild.id, channel.id)
+    if not found: await routed_send(interaction, "No saved lock state exists for that channel.",ephemeral=True); return
+    overwrite = channel.overwrites_for(guild.default_role)
+    overwrite.send_messages = previous
+    await channel.set_permissions(guild.default_role, overwrite=overwrite, reason=f"Unlocked by {interaction.user}")
+    await delete_lock_state(guild.id, channel.id)
+    await routed_send(interaction, f"Restored {channel.mention}.",ephemeral=True)
+
+
+@server_tools.command(name="nickname", description="Set a member's nickname.")
+@require_guild_permission(manage_nicknames=True)
+async def server_nickname(interaction:discord.Interaction,member:discord.Member,nickname:app_commands.Range[str,1,32]):
+    ensure_bot_permissions(interaction,"manage_nicknames"); await member.edit(nick=nickname,reason=f"Requested by {interaction.user}"); await routed_send(interaction, "Nickname updated.",ephemeral=True)
+
+
+@server_tools.command(name="clear_nickname", description="Clear a member's nickname.")
+@require_guild_permission(manage_nicknames=True)
+async def server_clear_nickname(interaction:discord.Interaction,member:discord.Member):
+    ensure_bot_permissions(interaction,"manage_nicknames"); await member.edit(nick=None,reason=f"Requested by {interaction.user}"); await routed_send(interaction, "Nickname cleared.",ephemeral=True)
+
+
+bot.tree.add_command(server_tools)
+
+
+# ============================================================
+# ADDITIONAL ROOT UTILITIES
+# ============================================================
+
+@bot.tree.command(name="snowflake", description="Decode a Discord snowflake ID's timestamp.")
+async def snowflake_command(interaction:discord.Interaction,snowflake:str):
+    try:
+        value=int(snowflake); dt=discord.utils.snowflake_time(value)
+    except Exception:
+        await routed_send(interaction, "Invalid Discord snowflake.",ephemeral=True); return
+    await routed_send(interaction, f"Created: {discord.utils.format_dt(dt,'F')} ({discord.utils.format_dt(dt,'R')})",ephemeral=True)
+
+
+@bot.tree.command(name="poll", description="Create a simple reaction poll.")
+async def poll_command(interaction:discord.Interaction,question:str,options:str):
+    choices=[x.strip() for x in options.split(",") if x.strip()]
+    if not 2<=len(choices)<=10:
+        await routed_send(interaction, "Provide 2-10 comma-separated options.",ephemeral=True); return
+    emojis=["1️⃣","2️⃣","3️⃣","4️⃣","5️⃣","6️⃣","7️⃣","8️⃣","9️⃣","🔟"]
+    description="\n".join(f"{emojis[idx]} {choice}" for idx,choice in enumerate(choices))
+    embed=discord.Embed(title=question,description=description)
+    response = await routed_send(interaction, embed=embed)
+    try:
+        # Detached relay/anonymous modes return the actual Message. Normal
+        # interaction responses return a callback object, so fetch the original.
+        message = response if isinstance(response, discord.Message) else await interaction.original_response()
+        for emoji in emojis[:len(choices)]:
+            await message.add_reaction(emoji)
+    except (discord.Forbidden, discord.HTTPException, discord.NotFound):
+        # The poll itself is still useful even if the bot cannot add reactions.
+        pass
+
+
+@bot.tree.command(name="echo_private", description="Echo text back only to you.")
+async def echo_private(interaction: discord.Interaction, text: str):
+    # This command explicitly promises privacy, so it intentionally overrides
+    # the user's global public/relay/anonymous response mode.
+    await send_text_result(interaction, text, filename="private_echo.txt", force_private=True)
+
+
+@bot.tree.command(name="commands", description="List application commands.")
+async def commands_list(interaction:discord.Interaction):
+    lines=sorted(cmd.qualified_name for cmd in bot.tree.walk_commands()); await send_text_result(interaction,"\n".join(lines),filename="commands.txt")
+
+
+@bot.tree.command(name="countdown", description="Show a Discord relative countdown to a date/time.")
+async def countdown(interaction:discord.Interaction,when:str):
+    try: ts=parse_when_value(when,await get_effective_timezone(interaction.guild_id))
+    except ValueError as e: await routed_send(interaction, str(e),ephemeral=True); return
+    await routed_send(interaction, f"<t:{int(ts)}:F> — <t:{int(ts)}:R>",ephemeral=True)
+
+
+@bot.tree.command(name="hash", description="Hash text using a modern hash function.")
+@app_commands.choices(algorithm=[c for c in CHECKSUM_CHOICES if c.value not in {"md5","sha1"}])
+async def hash_text_root(interaction:discord.Interaction,text:str,algorithm:app_commands.Choice[str]): await send_text_result(interaction,CHECKSUM_ALGORITHMS[algorithm.value](text.encode()).hexdigest())
+
+
+# ============================================================
+# CONTEXT MENUS
+# ============================================================
+
+async def context_remind_hour(interaction:discord.Interaction,message:discord.Message):
+    run_at=time.time()+3600; reminder=f"Reminder for message from {message.author}: {message.content[:1500]}\n{message.jump_url if message.guild else ''}"
+    job_id=await create_scheduled_job(user_id=interaction.user.id,channel_id=0,message=reminder,run_at=run_at,mode="long_dm",delivery_context="dm")
+    await routed_send(interaction, f"Reminder `{job_id}` set for <t:{int(run_at)}:R>.",ephemeral=True)
+
+
+async def context_quote_message(interaction:discord.Interaction,message:discord.Message):
+    content=message.content or "[no text content]"; text=f"{message.author}: {content}"
+    await send_text_result(interaction,text,filename="quote.txt")
+
+
+bot.tree.add_command(app_commands.ContextMenu(name="Remind me in 1 hour",callback=context_remind_hour))
+bot.tree.add_command(app_commands.ContextMenu(name="Quote message",callback=context_quote_message))
+
+
+# ============================================================
+# INTERNAL SELF-TESTS
+# ============================================================
+
+def run_internal_selftests() -> list[tuple[str, bool, str]]:
+    results: list[tuple[str, bool, str]] = []
+
+    def test(name: str, fn) -> None:
+        try:
+            fn()
+        except Exception as exc:
+            results.append((name, False, f"{type(exc).__name__}: {exc}"))
+        else:
+            results.append((name, True, "OK"))
+
+    sample = b"CALAMITY-self-test\x00\xff"
+    test("base64url round-trip", lambda: (_ for _ in ()).throw(AssertionError()) if b64d(b64e(sample)) != sample else None)
+    test("zlib bounded round-trip", lambda: (_ for _ in ()).throw(AssertionError()) if safe_zlib_decompress(zlib.compress(sample), 1024) != sample else None)
+    test("gzip bounded round-trip", lambda: (_ for _ in ()).throw(AssertionError()) if safe_gzip_decompress(gzip.compress(sample), 1024) != sample else None)
+    test("Caesar round-trip", lambda: (_ for _ in ()).throw(AssertionError()) if caesar_cipher(caesar_cipher("Attack at dawn!", 11), 11, True) != "Attack at dawn!" else None)
+    test("Vigenere round-trip", lambda: (_ for _ in ()).throw(AssertionError()) if vigenere_cipher(vigenere_cipher("ATTACKATDAWN", "LEMON"), "LEMON", True) != "ATTACKATDAWN" else None)
+    test("Atbash reciprocal", lambda: (_ for _ in ()).throw(AssertionError()) if atbash_cipher(atbash_cipher("Abc XYZ")) != "Abc XYZ" else None)
+    test("word pool unique", lambda: (_ for _ in ()).throw(AssertionError()) if len({w.casefold() for w in RANDOM_WORDS}) != len(RANDOM_WORDS) else None)
+    test("crypto package parser", lambda: (_ for _ in ()).throw(AssertionError()) if parse_crypto_package("TEST.a.b", "TEST", 2) != ["a", "b"] else None)
+    test("sound file boundaries", lambda: (_ for _ in ()).throw(AssertionError()) if any(p.is_symlink() or p.stat().st_size > MAX_SOUND_FILE_BYTES for p in get_sound_files()) else None)
+    test("command tree limits", lambda: validate_command_tree(bot.tree))
+    return results
+
+
+@dev.command(name="selftest", hidden=True)
+@developer_only()
+async def dev_selftest(ctx: commands.Context):
+    results = await run_blocking(run_internal_selftests)
+    passed = sum(1 for _, ok, _ in results if ok)
+    lines = [f"{'PASS' if ok else 'FAIL'}  {name}: {detail}" for name, ok, detail in results]
+    await ctx.send(f"```text\nSelf-test: {passed}/{len(results)} passed\n" + "\n".join(lines)[:1750] + "\n```")
+
+
+# ============================================================
+# VALIDATION / DEPENDENCY STATUS / EVENTS
+# ============================================================
+
+def _ffmpeg_available() -> bool:
+    try:
+        get_ffmpeg_executable()
+        return True
+    except Exception:
+        return False
+
+
+def dependency_status() -> dict[str, bool]:
+    return {
+        "ffmpeg": _ffmpeg_available(),
+        "cryptography": CRYPTOGRAPHY_AVAILABLE,
+        "qrcode": QR_ENCODE_AVAILABLE,
+        "opencv": QR_DECODE_AVAILABLE,
+        "pillow": PIL_AVAILABLE,
+        "pypdf": PYPDF_AVAILABLE,
+        "python-docx": DOCX_AVAILABLE,
+        "openpyxl": OPENPYXL_AVAILABLE,
+        "python-pptx": PPTX_AVAILABLE,
+        "pefile": PEFILE_AVAILABLE,
+        "pyelftools": ELFTOOLS_AVAILABLE,
+        "mutagen": MUTAGEN_AVAILABLE,
+        "fonttools": FONTTOOLS_AVAILABLE,
+        "scapy": SCAPY_AVAILABLE,
+        "androguard": ANDROGUARD_AVAILABLE,
+        "voice_support": hasattr(discord, "VoiceClient") and PYNACL_AVAILABLE and DAVEY_AVAILABLE,
+        "pynacl": PYNACL_AVAILABLE,
+        "davey": DAVEY_AVAILABLE,
+    }
+
+
+def validate_command_group(group: app_commands.Group, depth: int = 0) -> None:
+    if len(group.commands) > 25:
+        raise RuntimeError(f"/{group.qualified_name} has {len(group.commands)} children; Discord permits at most 25.")
+    names = set()
+    for command in group.commands:
+        if command.name in names:
+            raise RuntimeError(f"Duplicate command under /{group.qualified_name}: {command.name}")
+        names.add(command.name)
+        if isinstance(command, app_commands.Group):
+            if depth >= 1:
+                raise RuntimeError(f"Application-command groups are nested too deeply: {command.qualified_name}")
+            validate_command_group(command, depth + 1)
+
+
+def validate_command_tree(tree: app_commands.CommandTree) -> None:
+    roots = tree.get_commands()
+    slash = []
+    user_context = []
+    message_context = []
+    root_names = set()
+    for command in roots:
+        identity = (getattr(command, "type", None), command.name)
+        if identity in root_names:
+            raise RuntimeError(f"Duplicate root application command: {command.name}")
+        root_names.add(identity)
+        if isinstance(command, (app_commands.Command, app_commands.Group)):
+            slash.append(command)
+        elif isinstance(command, app_commands.ContextMenu):
+            if command.type == discord.AppCommandType.user:
+                user_context.append(command)
+            elif command.type == discord.AppCommandType.message:
+                message_context.append(command)
+    if len(slash) > 100:
+        raise RuntimeError(f"More than 100 global slash-command roots: {len(slash)}")
+    if len(user_context) > 5:
+        raise RuntimeError("More than 5 global user context menus.")
+    if len(message_context) > 5:
+        raise RuntimeError("More than 5 global message context menus.")
+    for command in slash:
+        if isinstance(command, app_commands.Group):
+            validate_command_group(command)
+
+    # Discord permits at most 25 options on an application command.  Validate
+    # every concrete command locally so a future edit produces a readable
+    # startup error rather than an opaque sync failure.
+    for command in tree.walk_commands():
+        if not isinstance(command, app_commands.Command):
+            continue
+        parameters = command.parameters
+        if len(parameters) > 25:
+            raise RuntimeError(
+                f"/{command.qualified_name} has {len(parameters)} parameters; Discord permits at most 25."
+            )
+        for parameter in parameters:
+            description = str(parameter.description or "")
+            if not 1 <= len(description) <= 100:
+                raise RuntimeError(
+                    f"/{command.qualified_name} parameter {parameter.name!r} has an invalid description length."
+                )
+
+
+def startup_self_check(tree: app_commands.CommandTree) -> None:
+    problems = []
+    if not RANDOM_WORDS or len(RANDOM_WORDS) < 100:
+        problems.append("Word pool is unexpectedly small.")
+    if len({w.casefold() for w in RANDOM_WORDS}) != len(RANDOM_WORDS):
+        problems.append("Word pool contains case-insensitive duplicates.")
+    if not SCRIPT_DIRECTORY.is_dir():
+        problems.append("Script directory is invalid.")
+    if not DISCORD_TOKEN:
+        problems.append("DISCORD_TOKEN is missing from environment/.env.")
+    try:
+        validate_command_tree(tree)
+    except Exception as exc:
+        problems.append(f"Command tree: {exc}")
+    prefix_names = [command.qualified_name for command in bot.walk_commands()]
+    duplicates = {name for name, count in collections.Counter(prefix_names).items() if count > 1}
+    if duplicates:
+        problems.append("Duplicate prefix commands: " + ", ".join(sorted(duplicates)))
+    if problems:
+        raise RuntimeError("Startup self-check failed:\n- " + "\n- ".join(problems))
+
+
+@bot.tree.error
+async def global_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    original = error.original if isinstance(error, app_commands.CommandInvokeError) else error
+
+    if isinstance(error, FeatureDisabled):
+        message = error.message
+    elif isinstance(error, app_commands.CommandOnCooldown):
+        message = f"Command is on cooldown. Try again in {error.retry_after:.1f}s."
+    elif isinstance(error, app_commands.MissingPermissions):
+        message = "You do not have permission to use this command."
+    elif isinstance(error, app_commands.BotMissingPermissions):
+        message = "The bot is missing required permissions: " + ", ".join(error.missing_permissions)
+    elif isinstance(error, app_commands.TransformerError):
+        message = "One of the command parameters was invalid."
+    elif isinstance(error, app_commands.NoPrivateMessage):
+        message = "This command only works in servers."
+    elif isinstance(error, app_commands.CommandSignatureMismatch):
+        message = "This command is out of sync with Discord. Restart the bot so its commands can resync."
+    elif isinstance(original, discord.Forbidden):
+        message = "Discord denied access for this operation. Check the bot's channel/server permissions."
+    elif isinstance(original, discord.NotFound):
+        message = "The Discord object this command was using no longer exists."
+    elif isinstance(original, ValueError):
+        message = str(original)[:1500] or "The command input was invalid."
+    else:
+        logger.error(
+            "Application command failed: %s",
+            getattr(interaction.command, "qualified_name", "unknown"),
+            exc_info=(type(original), original, original.__traceback__),
+        )
+        message = "The command failed unexpectedly."
+    try:
+        await routed_send(interaction, message, force_private=True)
+    except (discord.HTTPException, discord.NotFound):
+        pass
+
+
+@bot.event
+async def on_command_error(ctx: commands.Context, error: commands.CommandError):
+    if isinstance(error, DevSessionRequired):
+        if is_bot_developer(ctx.author.id):
+            await ctx.send("Developer console is locked. Use `!dev unlock <PIN>`.")
+        return
+    if isinstance(error, commands.CheckFailure):
+        if ctx.command and ctx.command.qualified_name.startswith("dev"):
+            return
+    if isinstance(error, commands.CommandNotFound):
+        return
+    if isinstance(error, commands.MissingRequiredArgument):
+        await ctx.send(f"Missing argument: `{error.param.name}`")
+        return
+    if isinstance(error, commands.BadArgument):
+        await ctx.send("One of the arguments is invalid.")
+        return
+    if ctx.command and ctx.command.qualified_name.startswith("dev") and is_bot_developer(ctx.author.id):
+        try:
+            await audit_dev_action(
+                ctx.author.id,
+                "command_error",
+                target=ctx.command.qualified_name,
+                details=type(error).__name__,
+                success=False,
+            )
+        except Exception:
+            logger.exception("Could not write developer audit error")
+    logger.error(
+        "Prefix command failed: %s",
+        ctx.command.qualified_name if ctx.command else "unknown",
+        exc_info=(type(error), error, error.__traceback__),
+    )
+
+
+@bot.listen("on_command_completion")
+async def audit_completed_dev_command(ctx: commands.Context):
+    if ctx.command and ctx.command.qualified_name.startswith("dev") and is_bot_developer(ctx.author.id):
+        # Deliberately log only the command name, never raw arguments/PINs/tokens.
+        try:
+            await audit_dev_action(ctx.author.id, "command_completed", target=ctx.command.qualified_name, success=True)
+        except Exception:
+            logger.exception("Could not write developer audit completion")
+
+
+@bot.event
+async def on_ready():
+    logger.info("Logged in as %s (%s) | guilds=%d | words=%d", bot.user, bot.user.id if bot.user else "?", len(bot.guilds), len(RANDOM_WORDS))
+
+    # Start the sound index only after the bot is online.  on_ready can run more
+    # than once after reconnects, while start_sound_scan itself prevents an
+    # unnecessary second concurrent scan.
+    try:
+        started = start_sound_scan()
+        if started:
+            logger.info("Background sound-library scan started")
+    except Exception:
+        logger.exception("Sound-library scan could not start; bot will continue without the preloaded catalog")
+
+
+@bot.event
+async def on_guild_remove(guild: discord.Guild):
+    VOICE_LOCKS.pop(guild.id, None)
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+if __name__ == "__main__":
+    if not DISCORD_TOKEN:
+        raise SystemExit(
+            "DISCORD_TOKEN is missing. Create a .env beside this script containing DISCORD_TOKEN=..."
+        )
+    bot.run(DISCORD_TOKEN, log_handler=None)
