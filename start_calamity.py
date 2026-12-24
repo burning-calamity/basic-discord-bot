@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Start the CALAMITY Discord Activity bot and a temporary Cloudflare tunnel.
+"""Start the Discord Activity bot and a temporary Cloudflare tunnel.
 Place this file next to the Activity package's discord_bot_full.py and .env.
 Run with the same Python environment as the bot. Ctrl+C stops both processes.
 """
