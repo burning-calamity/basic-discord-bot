@@ -1,4 +1,5 @@
 @echo off
+color 02
 setlocal
 cd /d "%~dp0"
 where python >nul 2>nul
