@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import ast
 import aiohttp
 import base64
 import binascii
 import collections
 import csv
+import difflib
 import gzip
 import hashlib
 import io
+import itertools
 import json
 import logging
 import math
@@ -22,16 +25,18 @@ import shutil
 import sqlite3
 import subprocess
 import struct
+import sys
 import tempfile
 import threading
 import time
 import traceback
 import urllib.parse
 import urllib.request
+import unicodedata
 import uuid as uuid_module
 import zipfile
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -219,6 +224,15 @@ logger = logging.getLogger("multi_tool_discord_bot")
 # CONSTANTS / LIMITS
 # ============================================================
 
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    """Read a bounded integer setting from the environment without letting bad input break startup."""
+    try:
+        value = int(os.getenv(name, str(default)).strip())
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(value, maximum))
+
+
 ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 ALPHABET25 = "ABCDEFGHIKLMNOPQRSTUVWXYZ"
 ALPHABET36 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -234,6 +248,19 @@ MAX_EXTRACTED_OBJECTS = 1000
 MAX_EXTRACTED_TOTAL = 100 * 1024 * 1024
 MAX_SINGLE_EMBEDDED = 25 * 1024 * 1024
 MAX_BINARY_STRINGS = 10000
+MAX_OFFICE_TEXT_CHARS = 2_000_000
+MAX_OFFICE_ITEMS = 50_000
+MAX_XLSX_CELLS = 100_000
+# Keep the JSON report itself smaller than the number of cells we may scan.
+# A 100k-cell workbook can otherwise create a very large Python object before
+# the final Discord upload-size guard ever runs.
+MAX_XLSX_REPORT_CELLS = 25_000
+MAX_JSON_SAFE_ITEMS = 2_000
+MAX_JSON_SAFE_DEPTH = 8
+MAX_JSON_SAFE_STRING = 50_000
+MAX_RUNTIME_CACHE_ENTRIES = 20_000
+MAX_PDF_TEXT_CHARS = 2_000_000
+MAX_PDF_PAGE_TEXT_CHARS = 500_000
 MAX_SQLITE_BLOB = 1024 * 1024
 SQLITE_MAX_ROWS_PER_TABLE = 10000
 MAX_PCAP_PACKETS = 100000
@@ -252,21 +279,14 @@ QR_ENCRYPT_PREFIX = "QRE1"
 SOUND_EXTENSIONS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus", ".webm"}
 MAX_SOUND_FILE_BYTES = 256 * 1024 * 1024
 SOUND_SHORTCUTS_DIRECTORY = SCRIPT_DIRECTORY / "mp3shortcuts"
-MAX_SOUND_CATALOG_FILES = 5000
-MAX_SOUND_SCAN_DEPTH = 8
-MAX_SOUND_SHORTCUTS = 500
-SOUND_CATALOG_TTL = 15.0
+MAX_SOUND_CATALOG_FILES = _env_int("MAX_SOUND_CATALOG_FILES", 25000, 100, 100000)
+MAX_SOUND_SCAN_DEPTH = _env_int("MAX_SOUND_SCAN_DEPTH", 16, 1, 32)
+MAX_SOUND_SHORTCUTS = _env_int("MAX_SOUND_SHORTCUTS", 5000, 1, 50000)
+SOUND_CATALOG_TTL = float(_env_int("SOUND_CATALOG_TTL", 120, 10, 3600))
+SOUND_OPUS_BITRATE_KBPS = _env_int("SOUND_OPUS_BITRATE_KBPS", 128, 16, 512)
 
 # Voice connections use a separate Discord media connection and UDP transport.
 # Keep these configurable because some networks complete the handshake slowly.
-def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
-    try:
-        value = int(os.getenv(name, str(default)).strip())
-    except (TypeError, ValueError):
-        value = default
-    return max(minimum, min(value, maximum))
-
-
 VOICE_CONNECT_TIMEOUT = _env_int("VOICE_CONNECT_TIMEOUT", 45, 10, 90)
 VOICE_CONNECT_RETRIES = _env_int("VOICE_CONNECT_RETRIES", 2, 1, 4)
 
@@ -278,9 +298,6 @@ ACTION_CHOICES = [
 # Safe built-in defaults for classical cipher commands.  Discord application
 # command parameters with Python defaults are optional, so users can run a
 # cipher with only the text (or, for demonstrations, with no arguments at all).
-DEFAULT_ENCRYPT_ACTION = ACTION_CHOICES[0]
-DEFAULT_QUAGMIRE_VARIANT = app_commands.Choice(name="Quagmire I", value="I")
-DEFAULT_PURPLE_SIZE = app_commands.Choice(name="Sixes switch", value=6)
 DEFAULT_CIPHER_TEXT = "HELLO WORLD"
 DEFAULT_SUBSTITUTION_ALPHABET = "QWERTYUIOPASDFGHJKLZXCVBNM"
 DEFAULT_ALBERTI_ALPHABET = "PHQGIUMEAYLNOFDXJKRCVSTZWB"
@@ -429,30 +446,63 @@ def safe_gzip_decompress(data: bytes, maximum: int = MAX_GZIP_DECOMPRESSED) -> b
 
 
 def safe_zlib_decompress(compressed: bytes, maximum: int = MAX_QR_DECOMPRESSED) -> bytes:
+    if maximum < 0:
+        raise ValueError("Invalid decompression limit.")
     decoder = zlib.decompressobj()
-    result = decoder.decompress(compressed, maximum + 1)
+    try:
+        result = decoder.decompress(compressed, maximum + 1)
+    except zlib.error as exc:
+        raise ValueError("Invalid compressed payload.") from exc
     if len(result) > maximum or decoder.unconsumed_tail:
-        raise ValueError("Decompressed payload is too large.")
-    tail = decoder.flush()
-    if len(result) + len(tail) > maximum:
         raise ValueError("Decompressed payload is too large.")
     if not decoder.eof:
         raise ValueError("Compressed payload is incomplete.")
-    return result + tail
+    if decoder.unused_data:
+        raise ValueError("Unexpected data after compressed payload.")
+    # With eof reached, all output has already been returned. Never use an
+    # unbounded flush on a stream supplied by a user.
+    return result
 
 
-def json_safe(value: Any) -> Any:
-    if value is None or isinstance(value, (str, int, float, bool)):
+def json_safe(value: Any, _depth: int = 0) -> Any:
+    """Convert arbitrary metadata to bounded JSON-safe values.
+
+    File metadata can contain recursively nested or extremely large structures.
+    Keep inspection reports useful without allowing metadata alone to construct
+    an unbounded in-memory report.
+    """
+    if _depth >= MAX_JSON_SAFE_DEPTH:
+        return "[maximum metadata depth reached]"
+    if value is None or isinstance(value, (int, float, bool)):
         return value
+    if isinstance(value, str):
+        if len(value) <= MAX_JSON_SAFE_STRING:
+            return value
+        return value[:MAX_JSON_SAFE_STRING] + "…[truncated]"
     if isinstance(value, (datetime, date)):
         return value.isoformat()
     if isinstance(value, bytes):
-        return {"type": "bytes", "size": len(value), "hex": value[:4096].hex(), "truncated": len(value) > 4096}
+        return {
+            "type": "bytes",
+            "size": len(value),
+            "hex": value[:4096].hex(),
+            "truncated": len(value) > 4096,
+        }
     if isinstance(value, dict):
-        return {str(k): json_safe(v) for k, v in value.items()}
+        result = {}
+        for index, (key, item) in enumerate(value.items()):
+            if index >= MAX_JSON_SAFE_ITEMS:
+                result["[truncated]"] = f"{len(value) - MAX_JSON_SAFE_ITEMS} additional item(s)"
+                break
+            result[str(key)[:500]] = json_safe(item, _depth + 1)
+        return result
     if isinstance(value, (list, tuple, set)):
-        return [json_safe(v) for v in value]
-    return str(value)
+        result = [json_safe(item, _depth + 1) for item in list(value)[:MAX_JSON_SAFE_ITEMS]]
+        if len(value) > MAX_JSON_SAFE_ITEMS:
+            result.append(f"[{len(value) - MAX_JSON_SAFE_ITEMS} additional item(s) truncated]")
+        return result
+    text = str(value)
+    return text if len(text) <= MAX_JSON_SAFE_STRING else text[:MAX_JSON_SAFE_STRING] + "…[truncated]"
 
 
 def shannon_entropy(data: bytes) -> float:
@@ -495,9 +545,30 @@ class DynamicLimiter:
 heavy_limiter = DynamicLimiter(3)
 
 
+_HEAVY_WORKERS: set[asyncio.Task] = set()
+
+
 async def run_blocking(function, *args, **kwargs):
-    async with heavy_limiter:
-        return await asyncio.to_thread(function, *args, **kwargs)
+    # Cancelling an asyncio waiter cannot stop an already running OS thread.
+    # Transfer ownership of the limiter slot to the worker, not the waiter.
+    await heavy_limiter.__aenter__()
+
+    async def work():
+        try:
+            return await asyncio.to_thread(function, *args, **kwargs)
+        finally:
+            await heavy_limiter.__aexit__(None, None, None)
+
+    task = asyncio.create_task(work(), name="bounded-blocking-work")
+    _HEAVY_WORKERS.add(task)
+
+    def finished(done):
+        _HEAVY_WORKERS.discard(done)
+        if not done.cancelled():
+            done.exception()  # retrieve even if the original waiter was cancelled
+
+    task.add_done_callback(finished)
+    return await asyncio.shield(task)
 
 
 # ============================================================
@@ -513,6 +584,9 @@ GLOBAL_SETTING_DEFAULTS: dict[str, Any] = {
     "crypto_commands": True,
     "classical_commands": True,
     "sound_commands": True,
+    "math_commands": True,
+    "member_commands": True,
+    "game_commands": True,
     "max_file_mb": 25,
     "max_qr_parts": 100,
     "heavy_task_limit": 3,
@@ -529,6 +603,9 @@ SERVER_SETTING_DEFAULTS: dict[str, Any] = {
     "crypto_commands": True,
     "classical_commands": True,
     "sound_commands": True,
+    "math_commands": True,
+    "member_commands": True,
+    "game_commands": True,
     "scheduler": True,
     "timezone": "UTC",
     "max_repeat": 10,
@@ -541,6 +618,10 @@ COMMAND_FAMILY_SETTINGS = {
     "crypto": "crypto_commands",
     "classical": "classical_commands",
     "sound": "sound_commands",
+    "math": "math_commands",
+    "member": "member_commands",
+    "game": "game_commands",
+    "activity": "game_commands",
 }
 
 SCHEDULER_ROOT_COMMANDS = {
@@ -557,8 +638,9 @@ def decode_setting(value: Optional[str], default: Any) -> Any:
     if value is None:
         return default
     try:
-        return json.loads(value)
-    except Exception:
+        decoded = json.loads(value)
+        return decoded if type(decoded) is type(default) else default
+    except (ValueError, TypeError):
         return default
 
 
@@ -604,14 +686,50 @@ def validate_server_setting_value(key: str, value: Any) -> Any:
     return value
 
 
+SETTING_CACHE_TTL = 5.0
+_GLOBAL_SETTING_CACHE: dict[str, tuple[float, Any]] = {}
+_SERVER_SETTING_CACHE: dict[tuple[int, str], tuple[float, Any]] = {}
+RESPONSE_SETTING_CACHE_TTL = 10.0
+_USER_RESPONSE_CACHE: dict[int, tuple[float, int]] = {}
+_SERVER_ANON_CACHE: dict[int, tuple[float, bool]] = {}
+
+
+def _cache_get(cache: dict, key, ttl: float):
+    item = cache.get(key)
+    if item is None:
+        return None, False
+    timestamp, value = item
+    if time.monotonic() - timestamp > ttl:
+        cache.pop(key, None)
+        return None, False
+    return value, True
+
+
+def _cache_put(cache: dict, key, value) -> None:
+    cache[key] = (time.monotonic(), value)
+    # TTL caches only evict an entry when that same key is read again. On a
+    # public bot with many one-time users this otherwise grows forever. Prune
+    # the oldest quarter when the configured ceiling is crossed.
+    if len(cache) > MAX_RUNTIME_CACHE_ENTRIES:
+        remove_count = max(1, len(cache) // 4)
+        oldest = sorted(cache.items(), key=lambda item: item[1][0])[:remove_count]
+        for stale_key, _ in oldest:
+            cache.pop(stale_key, None)
+
+
 async def get_global_setting(key: str) -> Any:
     if key not in GLOBAL_SETTING_DEFAULTS:
         raise ValueError(f"Unknown global setting: {key}")
+    cached, found = _cache_get(_GLOBAL_SETTING_CACHE, key, SETTING_CACHE_TTL)
+    if found:
+        return cached
     default = GLOBAL_SETTING_DEFAULTS[key]
     async with aiosqlite.connect(DATABASE) as db:
         cursor = await db.execute("SELECT value FROM global_settings WHERE key = ?", (key,))
         row = await cursor.fetchone()
-    return default if row is None else decode_setting(row[0], default)
+    value = default if row is None else decode_setting(row[0], default)
+    _cache_put(_GLOBAL_SETTING_CACHE, key, value)
+    return value
 
 
 async def set_global_setting(key: str, value: Any) -> None:
@@ -624,20 +742,29 @@ async def set_global_setting(key: str, value: Any) -> None:
             (key, encode_setting(value)),
         )
         await db.commit()
+    _cache_put(_GLOBAL_SETTING_CACHE, key, value)
     if key == "heavy_task_limit":
         await heavy_limiter.set_limit(int(value))
+    if key == "scheduler_enabled":
+        bot.scheduler_wakeup.set()
 
 
 async def get_server_setting(guild_id: int, key: str) -> Any:
     if key not in SERVER_SETTING_DEFAULTS:
         raise ValueError(f"Unknown server setting: {key}")
+    cache_key = (int(guild_id), key)
+    cached, found = _cache_get(_SERVER_SETTING_CACHE, cache_key, SETTING_CACHE_TTL)
+    if found:
+        return cached
     default = SERVER_SETTING_DEFAULTS[key]
     async with aiosqlite.connect(DATABASE) as db:
         cursor = await db.execute(
             "SELECT value FROM server_settings WHERE guild_id=? AND key=?", (guild_id, key)
         )
         row = await cursor.fetchone()
-    return default if row is None else decode_setting(row[0], default)
+    value = default if row is None else decode_setting(row[0], default)
+    _cache_put(_SERVER_SETTING_CACHE, cache_key, value)
+    return value
 
 
 async def set_server_setting(guild_id: int, key: str, value: Any) -> None:
@@ -651,6 +778,7 @@ async def set_server_setting(guild_id: int, key: str, value: Any) -> None:
             (guild_id, key, encode_setting(value)),
         )
         await db.commit()
+    _cache_put(_SERVER_SETTING_CACHE, (int(guild_id), key), value)
 
 
 async def get_effective_timezone(guild_id: Optional[int]) -> ZoneInfo:
@@ -820,6 +948,40 @@ async def command_enabled(interaction: discord.Interaction) -> tuple[bool, Optio
 
 
 class ManagedCommandTree(app_commands.CommandTree):
+    async def sync(self, *, guild=None):
+        # discord.py 2.7's normal bulk overwrite does not serialize primary
+        # Entry Point commands. Preserve the portal-created Activity launcher.
+        if guild is not None:
+            return await super().sync(guild=guild)
+        app_id = self.client.application_id
+        existing = await self.client.http.get_global_commands(app_id)
+        entry = next((c for c in existing if c.get("type") == 4), None)
+        if entry is None:
+            if os.getenv("ENABLE_ACTIVITY", "0").lower() in {"1", "true", "yes", "on"}:
+                logger.warning("Enable Activities in the Developer Portal to create the default Launch entry point.")
+            return await super().sync(guild=guild)
+        roots = self.get_commands()
+        payload = [await c.get_translated_payload(self, self.translator) if self.translator else c.to_dict(self) for c in roots]
+        # Do not silently relax the portal's permissions, contexts or NSFW flag.
+        entry_payload = {key: entry[key] for key in (
+            "id", "type", "name", "description", "handler", "integration_types", "contexts",
+            "default_member_permissions", "nsfw", "name_localizations", "description_localizations"
+        ) if key in entry}
+        entry_payload.setdefault("handler", 2)
+        entry_payload["description"] = entry_payload.get("description") or "Play CALAMITY games with friends"
+        payload.append(entry_payload)
+        try:
+            # The callers only use len(synced); preserve AppCommand return type.
+            data = await self.client.http.bulk_upsert_global_commands(app_id, payload=payload)
+        except discord.HTTPException as exc:
+            if exc.status == 400:
+                logger.error("Activity-aware command sync rejected. Check both installation contexts and Activity settings.")
+                # The appended Entry Point is not a discord.py Command, so its
+                # validation errors cannot safely be indexed into the roots list.
+                raise RuntimeError("Invalid Activity command registration; check the preceding Discord error.") from exc
+            raise
+        return [app_commands.AppCommand(data=d, state=self.client._connection) for d in data if d.get("type") != 4]
+
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         enabled, reason = await command_enabled(interaction)
         if not enabled:
@@ -844,6 +1006,7 @@ class MyBot(commands.Bot):
         self.scheduler_wakeup = asyncio.Event()
         self.scheduler_task: Optional[asyncio.Task] = None
         self.presence_task: Optional[asyncio.Task] = None
+        self.activity_service = None
 
     async def setup_hook(self):
         await init_database()
@@ -851,21 +1014,37 @@ class MyBot(commands.Bot):
         await recover_abandoned_jobs()
         await heavy_limiter.set_limit(int(await get_global_setting("heavy_task_limit")))
         startup_self_check(self.tree)
+        if os.getenv("ENABLE_ACTIVITY", "0").lower() in {"1", "true", "yes", "on"}:
+            try:
+                from activity_backend import ActivityService
+                secret = os.getenv("DISCORD_CLIENT_SECRET", "").strip()
+                if not secret:
+                    raise RuntimeError("DISCORD_CLIENT_SECRET is missing from .env")
+                self.activity_service = ActivityService(sys.modules[__name__], str(self.application_id), secret, DISCORD_TOKEN, SCRIPT_DIRECTORY / "activity" / "dist")
+                await self.activity_service.start(int(os.getenv("ACTIVITY_PORT", "3000")))
+            except Exception:
+                logger.exception("Activity server could not start; normal bot commands remain available")
+                self.activity_service = None
         # Do not start the potentially large sound scan until Discord is fully
         # connected.  Sound indexing is optional and must never prevent login.
         self.scheduler_task = asyncio.create_task(scheduler_worker(self), name="scheduler-worker")
         self.presence_task = asyncio.create_task(restore_presence(self), name="presence-restore")
         try:
             synced = await self.tree.sync()
-        except Exception:
-            # A malformed/new command or a temporary Discord API problem should
-            # not terminate the entire process.  The traceback remains in the
-            # console so the exact sync problem is still visible.
-            logger.exception("Application-command sync failed; continuing with the previously synced command set")
+        except app_commands.CommandSyncFailure:
+            logger.exception("Application-command sync rejected the local command schema")
+            raise
+        except discord.Forbidden:
+            logger.exception("Application-command sync was forbidden; check the applications.commands installation scope")
+            raise
+        except discord.HTTPException:
+            logger.exception("Application-command sync failed temporarily; continuing with the previously synced command set")
         else:
             logger.info("Synced %d root application commands", len(synced))
 
     async def close(self):
+        if self.activity_service is not None:
+            await self.activity_service.close()
         for task in (self.scheduler_task, self.presence_task):
             if task is not None and not task.done():
                 task.cancel()
@@ -910,6 +1089,9 @@ RESPONSE_MODE_NAMES = {
 
 
 async def get_user_response_mode(user_id: int) -> int:
+    cached, found = _cache_get(_USER_RESPONSE_CACHE, int(user_id), RESPONSE_SETTING_CACHE_TTL)
+    if found:
+        return int(cached)
     async with aiosqlite.connect(DATABASE) as db:
         cursor = await db.execute(
             "SELECT mode FROM user_response_settings WHERE user_id=?",
@@ -917,12 +1099,16 @@ async def get_user_response_mode(user_id: int) -> int:
         )
         row = await cursor.fetchone()
     if row is None:
-        return RESPONSE_MODE_PRIVATE
-    try:
-        mode = int(row[0])
-    except (TypeError, ValueError):
-        return RESPONSE_MODE_PRIVATE
-    return mode if mode in RESPONSE_MODE_NAMES else RESPONSE_MODE_PRIVATE
+        mode = RESPONSE_MODE_PRIVATE
+    else:
+        try:
+            mode = int(row[0])
+        except (TypeError, ValueError):
+            mode = RESPONSE_MODE_PRIVATE
+        if mode not in RESPONSE_MODE_NAMES:
+            mode = RESPONSE_MODE_PRIVATE
+    _cache_put(_USER_RESPONSE_CACHE, int(user_id), mode)
+    return mode
 
 
 async def set_user_response_mode(user_id: int, mode: int) -> None:
@@ -940,16 +1126,22 @@ async def set_user_response_mode(user_id: int, mode: int) -> None:
             (user_id, mode, time.time()),
         )
         await db.commit()
+    _cache_put(_USER_RESPONSE_CACHE, int(user_id), int(mode))
 
 
 async def get_server_anonymous_enabled(guild_id: int) -> bool:
+    cached, found = _cache_get(_SERVER_ANON_CACHE, int(guild_id), RESPONSE_SETTING_CACHE_TTL)
+    if found:
+        return bool(cached)
     async with aiosqlite.connect(DATABASE) as db:
         cursor = await db.execute(
             "SELECT anonymous_enabled FROM server_response_settings WHERE guild_id=?",
             (guild_id,),
         )
         row = await cursor.fetchone()
-    return bool(row[0]) if row is not None else False
+    enabled = bool(row[0]) if row is not None else False
+    _cache_put(_SERVER_ANON_CACHE, int(guild_id), enabled)
+    return enabled
 
 
 async def set_server_anonymous_enabled(guild_id: int, enabled: bool) -> None:
@@ -965,6 +1157,7 @@ async def set_server_anonymous_enabled(guild_id: int, enabled: bool) -> None:
             (guild_id, int(enabled), time.time()),
         )
         await db.commit()
+    _cache_put(_SERVER_ANON_CACHE, int(guild_id), bool(enabled))
 
 
 async def get_effective_response_mode(interaction: discord.Interaction) -> int:
@@ -1322,14 +1515,47 @@ async def send_text_result(
 ):
     text = str(text)
     if len(text) <= 1750 and "```" not in text:
-        kwargs = {"content": f"```text\n{text}\n```", "ephemeral": ephemeral}
-    else:
-        kwargs = {
-            "content": "Result attached.",
-            "file": discord.File(io.BytesIO(text.encode("utf-8", errors="replace")), filename=safe_filename(filename)),
-            "ephemeral": ephemeral,
-        }
-    return await routed_send(interaction, force_private=force_private, **kwargs)
+        return await routed_send(
+            interaction,
+            content=f"```text\n{text}\n```",
+            ephemeral=ephemeral,
+            force_private=force_private,
+        )
+
+    raw = text.encode("utf-8", errors="replace")
+    limit = int(getattr(interaction, "filesize_limit", 0) or 0)
+    if not limit or len(raw) <= limit:
+        return await routed_send(
+            interaction,
+            content="Result attached.",
+            file=discord.File(io.BytesIO(raw), filename=safe_filename(filename)),
+            ephemeral=ephemeral,
+            force_private=force_private,
+        )
+
+    compressed = gzip.compress(raw, compresslevel=6)
+    gz_name = safe_filename(filename) + ".gz"
+    if len(compressed) <= limit:
+        return await routed_send(
+            interaction,
+            content=(
+                "Result exceeded the Discord upload limit as plain text, so it was gzip-compressed. "
+                f"Original: {len(raw):,} bytes; compressed: {len(compressed):,} bytes."
+            ),
+            file=discord.File(io.BytesIO(compressed), filename=gz_name),
+            ephemeral=ephemeral,
+            force_private=force_private,
+        )
+
+    return await routed_send(
+        interaction,
+        (
+            "The generated text is too large to upload even after gzip compression. "
+            f"Original: {len(raw):,} bytes; compressed: {len(compressed):,} bytes; "
+            f"Discord limit: {limit:,} bytes."
+        ),
+        force_private=True,
+    )
 
 
 async def send_generated_file(
@@ -1518,7 +1744,8 @@ async def mark_job_permanent_failure(job_id: int, error: Exception) -> None:
         await db.execute(
             """
             UPDATE scheduled_messages
-            SET status='failed', last_error=?, claimed_at=NULL
+            SET status='failed', last_error=?, claimed_at=NULL,
+                interaction_token=NULL, interaction_application_id=NULL, interaction_expires_at=NULL
             WHERE id=?
             """,
             (str(error)[:1000], job_id),
@@ -1721,29 +1948,39 @@ async def next_scheduler_delay() -> float:
 
 async def scheduler_worker(client: MyBot) -> None:
     await client.wait_until_ready()
-    last_recovery = 0.0
+    last_recovery = -60.0
+    failures = 0
     while not client.is_closed():
-        now = time.time()
-        if now - last_recovery >= 60:
-            await recover_abandoned_jobs()
-            last_recovery = now
-        if not await get_global_setting("scheduler_enabled"):
+        try:
+            # Clear before reading DB/settings so a concurrent enqueue or
+            # settings change cannot be lost between the query and the wait.
             client.scheduler_wakeup.clear()
+            now = time.monotonic()
+            if now - last_recovery >= 60:
+                await recover_abandoned_jobs()
+                last_recovery = now
+            if await get_global_setting("scheduler_enabled"):
+                job = await claim_next_job()
+                if job is not None:
+                    await process_job(client, job)
+                    failures = 0
+                    continue
+                delay = await next_scheduler_delay()
+            else:
+                delay = 60.0
+            failures = 0
             try:
-                await asyncio.wait_for(client.scheduler_wakeup.wait(), timeout=60)
+                await asyncio.wait_for(client.scheduler_wakeup.wait(), timeout=max(0.05, delay))
             except asyncio.TimeoutError:
                 pass
-            continue
-        job = await claim_next_job()
-        if job is not None:
-            await process_job(client, job)
-            continue
-        client.scheduler_wakeup.clear()
-        delay = await next_scheduler_delay()
-        try:
-            await asyncio.wait_for(client.scheduler_wakeup.wait(), timeout=delay)
-        except asyncio.TimeoutError:
-            pass
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # An unavailable/locked database must not permanently kill the
+            # scheduler. Claims left running are recovered by the existing lease.
+            failures = min(failures + 1, 6)
+            logger.exception("Scheduler iteration failed; will retry")
+            await asyncio.sleep(min(2 ** failures, 60))
 
 
 async def cancel_scheduled_job(job_id: int, user_id: int) -> bool:
@@ -2314,6 +2551,7 @@ async def dev_global_reset(ctx: commands.Context, key: str):
     async with aiosqlite.connect(DATABASE) as db:
         await db.execute("DELETE FROM global_settings WHERE key=?", (key,))
         await db.commit()
+    _GLOBAL_SETTING_CACHE.pop(key, None)
     if key == "heavy_task_limit":
         await heavy_limiter.set_limit(GLOBAL_SETTING_DEFAULTS[key])
     if key.startswith("presence_"):
@@ -2376,6 +2614,7 @@ async def dev_server_reset(ctx: commands.Context, guild_id: int, key: str):
     async with aiosqlite.connect(DATABASE) as db:
         await db.execute("DELETE FROM server_settings WHERE guild_id=? AND key=?", (guild_id, key))
         await db.commit()
+    _SERVER_SETTING_CACHE.pop((int(guild_id), key), None)
     await audit_dev_action(ctx.author.id, "server_reset", target=f"{guild_id}:{key}")
     await ctx.send(f"`{guild_id}:{key}` reset to default.")
 
@@ -2527,8 +2766,8 @@ async def dev_job(ctx: commands.Context, job_id: int):
         value = row[key]
         if key == "interaction_token" and value:
             value = "[REDACTED]"
-        if key == "message" and value and len(value) > 300:
-            value = value[:300] + "..."
+        if key == "message" and value:
+            value = f"[private content omitted; {len(value)} characters]"
         lines.append(f"{key} = {value}")
     text = "\n".join(lines)
     if len(text) <= 1900:
@@ -2608,7 +2847,9 @@ async def dev_run_job(ctx: commands.Context, job_id: int):
 async def dev_cancel_job(ctx: commands.Context, job_id: int):
     async with aiosqlite.connect(DATABASE) as db:
         cursor = await db.execute(
-            "UPDATE scheduled_messages SET status='cancelled',claimed_at=NULL WHERE id=? AND status IN ('pending','failed')",
+            "UPDATE scheduled_messages SET status='cancelled',claimed_at=NULL, "
+            "interaction_token=NULL,interaction_application_id=NULL,interaction_expires_at=NULL "
+            "WHERE id=? AND status IN ('pending','failed')",
             (job_id,),
         )
         changed = cursor.rowcount == 1
@@ -2643,6 +2884,8 @@ async def dev_reset_server(ctx: commands.Context, guild_id: int, token: str):
         cursor = await db.execute("DELETE FROM server_settings WHERE guild_id=?", (guild_id,))
         count = cursor.rowcount
         await db.commit()
+    for cache_key in [cache_key for cache_key in _SERVER_SETTING_CACHE if cache_key[0] == int(guild_id)]:
+        _SERVER_SETTING_CACHE.pop(cache_key, None)
     await audit_dev_action(ctx.author.id, "reset_server", target=str(guild_id), details=f"removed={count}")
     await ctx.send(f"Removed {count} custom server settings.")
 
@@ -2791,7 +3034,7 @@ async def dev_wordstats(ctx: commands.Context):
 @dev.command(name="dependencies", hidden=True)
 @developer_only()
 async def dev_dependencies(ctx: commands.Context):
-    status = dependency_status()
+    status = await run_blocking(dependency_status)
     text = "\n".join(f"{name:<15} {'OK' if available else 'MISSING'}" for name, available in status.items())
     await ctx.send(f"```text\n{text}\n```")
 
@@ -2836,6 +3079,23 @@ async def _response_status_text(interaction: discord.Interaction) -> str:
         f"Context: `{location}`\n"
         f"Anonymous allowed here: **{'yes' if anonymous_enabled else 'no'}**"
     )
+
+
+@dev.command(name="cache_status",hidden=True)
+@developer_only()
+async def dev_cache_status(ctx:commands.Context):
+    lines=[f"global_settings_cache={len(_GLOBAL_SETTING_CACHE)}",f"server_settings_cache={len(_SERVER_SETTING_CACHE)}",f"user_response_cache={len(_USER_RESPONSE_CACHE)}",f"server_anonymous_cache={len(_SERVER_ANON_CACHE)}",f"voice_locks={len(VOICE_LOCKS)}",f"voice_errors={len(LAST_VOICE_ERRORS)}",f"sound_catalog={sound_scan_status()[2]}",f"shortcut_cache={len(_SOUND_SHORTCUT_CACHE)}"]
+    await ctx.send("```text\n"+"\n".join(lines)+"\n```")
+
+@dev.command(name="clear_caches",hidden=True)
+@developer_unlocked()
+async def dev_clear_caches(ctx:commands.Context):
+    _GLOBAL_SETTING_CACHE.clear();_SERVER_SETTING_CACHE.clear();_USER_RESPONSE_CACHE.clear();_SERVER_ANON_CACHE.clear();LAST_VOICE_ERRORS.clear();await audit_dev_action(ctx.author.id,"clear_caches",success=True);await ctx.send("Runtime settings/response/voice-error caches cleared.")
+
+@dev.command(name="sound_stats",hidden=True)
+@developer_only()
+async def dev_sound_stats(ctx:commands.Context):
+    running,complete,loaded=sound_scan_status();catalog=await asyncio.to_thread(get_sound_catalog);total=sum(e.size_bytes for e in catalog);ext=collections.Counter(e.path.suffix.lower() for e in catalog);text=f"loaded={loaded}\nscan_running={running}\nscan_complete={complete}\ncatalog_bytes={total}\nshortcut_cache={len(_SOUND_SHORTCUT_CACHE)}\nextensions={dict(sorted(ext.items()))}";await ctx.send("```text\n"+text[:1900]+"\n```")
 
 
 @bot.tree.command(
@@ -2901,7 +3161,7 @@ async def response_command(
     description="Enable or disable anonymous command responses in this server.",
 )
 @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
-@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_installs(guilds=True, users=False)
 @app_commands.default_permissions(manage_guild=True)
 async def response_anonymous_admin(
     interaction: discord.Interaction,
@@ -4028,6 +4288,53 @@ async def text_base64_decode(interaction: discord.Interaction, text: str):
     await send_text_result(interaction, result)
 
 
+@text_tools.command(name="frequency", description="Count the most common characters in text.")
+async def text_frequency(interaction: discord.Interaction, text: str, limit: int = 30):
+    limit = max(1, min(int(limit), 100))
+    counts = collections.Counter(text)
+    if not counts:
+        await routed_send(interaction, "The text is empty.", ephemeral=True); return
+    def label(ch: str) -> str:
+        return {" ": "SPACE", "\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(ch, ch)
+    await send_text_result(interaction, "\n".join(f"{label(ch)!r}: {count}" for ch, count in counts.most_common(limit)), filename="character_frequency.txt")
+
+@text_tools.command(name="sort_lines", description="Sort text lines alphabetically.")
+async def text_sort_lines(interaction: discord.Interaction, text: str, reverse: bool = False, ignore_case: bool = True):
+    lines = text.splitlines(); lines.sort(key=(lambda v: v.casefold()) if ignore_case else None, reverse=reverse)
+    await send_text_result(interaction, "\n".join(lines), filename="sorted_lines.txt")
+
+@text_tools.command(name="unique_lines", description="Remove duplicate lines while preserving the first occurrence.")
+async def text_unique_lines(interaction: discord.Interaction, text: str, ignore_case: bool = False):
+    seen=set(); output=[]
+    for line in text.splitlines():
+        key=line.casefold() if ignore_case else line
+        if key not in seen: seen.add(key); output.append(line)
+    await send_text_result(interaction, "\n".join(output), filename="unique_lines.txt")
+
+@text_tools.command(name="normalize", description="Normalize whitespace and Unicode text.")
+async def text_normalize(interaction: discord.Interaction, text: str, collapse_whitespace: bool = True, lowercase: bool = False):
+    result=unicodedata.normalize("NFKC", text)
+    if collapse_whitespace: result=re.sub(r"\s+", " ", result).strip()
+    if lowercase: result=result.casefold()
+    await send_text_result(interaction, result, filename="normalized.txt")
+
+@text_tools.command(name="unicode", description="Show Unicode code points and names for text.")
+async def text_unicode(interaction: discord.Interaction, text: str):
+    if not text:
+        await routed_send(interaction, "The text is empty.", ephemeral=True); return
+    lines=[f"{i:03d}  U+{ord(ch):04X}  {ch!r:<8}  {unicodedata.name(ch, 'UNNAMED')}" for i,ch in enumerate(text[:200],1)]
+    if len(text)>200: lines.append(f"... {len(text)-200} additional characters omitted")
+    await send_text_result(interaction, "\n".join(lines), filename="unicode_info.txt")
+
+@text_tools.command(name="slugify", description="Convert text into a simple URL/file-friendly slug.")
+async def text_slugify(interaction: discord.Interaction, text: str, separator: str = "-"):
+    if not separator or len(separator)>3 or any(ch.isalnum() for ch in separator):
+        await routed_send(interaction, "Separator must be 1-3 non-alphanumeric characters.", ephemeral=True); return
+    normalized=unicodedata.normalize("NFKD", text).encode("ascii","ignore").decode("ascii").casefold()
+    result=re.sub(r"[^a-z0-9]+", separator, normalized).strip(separator)
+    await send_text_result(interaction, result or "(empty slug)", filename="slug.txt")
+
+
 @checksum_tools.command(name="text", description="Calculate a checksum for text.")
 @app_commands.choices(algorithm=CHECKSUM_CHOICES)
 async def checksum_text(interaction: discord.Interaction, text: str, algorithm: app_commands.Choice[str]):
@@ -4069,8 +4376,173 @@ async def checksum_verify(
     )
 
 
+
+# ============================================================
+# SAFE MATH TOOLKIT
+# ============================================================
+math_tools = app_commands.Group(name="math", description="Safe calculator and number utilities.")
+_MATH_CONSTANTS={"pi":math.pi,"e":math.e,"tau":math.tau}
+_MATH_FUNCTIONS={"abs":abs,"sqrt":math.sqrt,"sin":math.sin,"cos":math.cos,"tan":math.tan,"asin":math.asin,"acos":math.acos,"atan":math.atan,"log":math.log,"log10":math.log10,"exp":math.exp,"floor":math.floor,"ceil":math.ceil,"round":round}
+
+def _safe_math_eval(expression: str) -> int | float:
+    if not expression or len(expression)>300: raise ValueError("Expression must contain 1-300 characters.")
+    try: tree=ast.parse(expression,mode="eval")
+    except SyntaxError as exc: raise ValueError("Invalid mathematical expression.") from exc
+    budget=[0]
+    def checked(v):
+        if isinstance(v,bool) or not isinstance(v,(int,float)): raise ValueError("Expression produced an unsupported value.")
+        if isinstance(v,float) and not math.isfinite(v): raise ValueError("Result is not finite.")
+        if abs(v)>10**100: raise ValueError("Result is too large.")
+        return v
+    def visit(node):
+        budget[0]+=1
+        if budget[0]>120: raise ValueError("Expression is too complex.")
+        if isinstance(node,ast.Constant):
+            if isinstance(node.value,bool) or not isinstance(node.value,(int,float)): raise ValueError("Only numeric constants are allowed.")
+            return checked(node.value)
+        if isinstance(node,ast.Name):
+            if node.id in _MATH_CONSTANTS: return _MATH_CONSTANTS[node.id]
+            raise ValueError(f"Unknown name: {node.id}")
+        if isinstance(node,ast.UnaryOp):
+            v=visit(node.operand)
+            if isinstance(node.op,ast.UAdd): return checked(+v)
+            if isinstance(node.op,ast.USub): return checked(-v)
+            raise ValueError("Unsupported unary operator.")
+        if isinstance(node,ast.BinOp):
+            a=visit(node.left); b=visit(node.right)
+            if isinstance(node.op,ast.Add): r=a+b
+            elif isinstance(node.op,ast.Sub): r=a-b
+            elif isinstance(node.op,ast.Mult): r=a*b
+            elif isinstance(node.op,ast.Div): r=a/b
+            elif isinstance(node.op,ast.FloorDiv): r=a//b
+            elif isinstance(node.op,ast.Mod): r=a%b
+            elif isinstance(node.op,ast.Pow):
+                if abs(b)>100 or abs(a)>10**20: raise ValueError("Exponentiation is too large.")
+                r=a**b
+            else: raise ValueError("Unsupported operator.")
+            return checked(r)
+        if isinstance(node,ast.Call):
+            if not isinstance(node.func,ast.Name) or node.func.id not in _MATH_FUNCTIONS or node.keywords or len(node.args)>4: raise ValueError("Unsupported function.")
+            try: return checked(_MATH_FUNCTIONS[node.func.id](*[visit(arg) for arg in node.args]))
+            except (ValueError,OverflowError,ZeroDivisionError,TypeError) as exc: raise ValueError(f"Math error: {exc}") from exc
+        raise ValueError("Unsupported expression element.")
+    try: return visit(tree.body)
+    except ZeroDivisionError as exc: raise ValueError("Division by zero.") from exc
+
+def _parse_integer_list(text: str, maximum_items: int=50) -> list[int]:
+    parts=[p for p in re.split(r"[\s,;]+",text.strip()) if p]
+    if not parts or len(parts)>maximum_items: raise ValueError(f"Provide between 1 and {maximum_items} integers.")
+    try: return [int(p,10) for p in parts]
+    except ValueError as exc: raise ValueError("The list contains a non-integer value.") from exc
+
+def _parse_float_list(text: str, maximum_items: int=1000) -> list[float]:
+    parts=[p for p in re.split(r"[\s,;]+",text.strip()) if p]
+    if not parts or len(parts)>maximum_items: raise ValueError(f"Provide between 1 and {maximum_items} numbers.")
+    try: values=[float(p) for p in parts]
+    except ValueError as exc: raise ValueError("The list contains a non-numeric value.") from exc
+    if not all(math.isfinite(v) for v in values): raise ValueError("All numbers must be finite.")
+    return values
+
+def _integer_to_base(value:int,base:int)->str:
+    digits="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    if value==0:return "0"
+    sign="-" if value<0 else ""; value=abs(value); out=[]
+    while value: value,r=divmod(value,base); out.append(digits[r])
+    return sign+"".join(reversed(out))
+
+def _is_prime_64(n:int)->bool:
+    if n<2:return False
+    for p in (2,3,5,7,11,13,17,19,23,29,31,37):
+        if n%p==0:return n==p
+    d=n-1;s_count=0
+    while d%2==0:s_count+=1;d//=2
+    for a in (2,325,9375,28178,450775,9780504,1795265022):
+        if a%n==0:continue
+        x=pow(a,d,n)
+        if x in (1,n-1):continue
+        for _ in range(s_count-1):
+            x=pow(x,2,n)
+            if x==n-1:break
+        else:return False
+    return True
+
+def _factor_integer(number:int)->list[int]:
+    if number==0:raise ValueError("0 has infinitely many divisors.")
+    n=abs(number);f=[];d=2
+    while d*d<=n:
+        while n%d==0:f.append(d);n//=d
+        d=3 if d==2 else d+2
+    if n>1:f.append(n)
+    if number<0:f.insert(0,-1)
+    return f
+
+@math_tools.command(name="calculate",description="Safely evaluate a mathematical expression.")
+async def math_calculate(interaction:discord.Interaction,expression:str):
+    try:r=_safe_math_eval(expression)
+    except ValueError as exc:await routed_send(interaction,str(exc),ephemeral=True);return
+    await send_text_result(interaction,f"{expression} = {r}",filename="calculation.txt")
+
+@math_tools.command(name="base_convert",description="Convert an integer between bases 2 and 36.")
+async def math_base_convert(interaction:discord.Interaction,number:str,from_base:int=10,to_base:int=16):
+    if not 2<=from_base<=36 or not 2<=to_base<=36:await routed_send(interaction,"Bases must be between 2 and 36.",ephemeral=True);return
+    clean=number.strip().replace("_","")
+    if not clean or len(clean)>256:await routed_send(interaction,"Number must contain 1-256 characters.",ephemeral=True);return
+    try:value=int(clean,from_base)
+    except ValueError:await routed_send(interaction,f"That is not a valid base-{from_base} integer.",ephemeral=True);return
+    if value.bit_length()>4096:await routed_send(interaction,"Number is too large.",ephemeral=True);return
+    await send_text_result(interaction,_integer_to_base(value,to_base),filename="base_conversion.txt")
+
+@math_tools.command(name="gcd",description="Find the greatest common divisor of several integers.")
+async def math_gcd(interaction:discord.Interaction,numbers:str):
+    try:values=_parse_integer_list(numbers)
+    except ValueError as exc:await routed_send(interaction,str(exc),ephemeral=True);return
+    result=0
+    for v in values:result=math.gcd(result,v)
+    await routed_send(interaction,f"GCD = `{result}`")
+
+@math_tools.command(name="lcm",description="Find the least common multiple of several integers.")
+async def math_lcm(interaction:discord.Interaction,numbers:str):
+    try:values=_parse_integer_list(numbers)
+    except ValueError as exc:await routed_send(interaction,str(exc),ephemeral=True);return
+    result=1
+    for v in values:
+        result=math.lcm(result,v)
+        if result.bit_length()>4096:await routed_send(interaction,"LCM is too large.",ephemeral=True);return
+    await send_text_result(interaction,f"LCM = {result}",filename="lcm.txt")
+
+@math_tools.command(name="prime",description="Test whether an integer up to 64 bits is prime.")
+async def math_prime(interaction:discord.Interaction,number:str):
+    try:n=int(number.strip(),10)
+    except ValueError:await routed_send(interaction,"Enter a base-10 integer.",ephemeral=True);return
+    if n<0 or n.bit_length()>64:await routed_send(interaction,"Number must be between 0 and 2^64-1.",ephemeral=True);return
+    await routed_send(interaction,f"`{n}` is **{'prime' if _is_prime_64(n) else 'not prime'}**.")
+
+@math_tools.command(name="factors",description="Prime-factor an integer up to 10 billion.")
+async def math_factors(interaction:discord.Interaction,number:int):
+    if abs(number)>10_000_000_000:await routed_send(interaction,"For predictable runtime, this command is limited to |n| <= 10,000,000,000.",ephemeral=True);return
+    try:factors=await run_blocking(_factor_integer,number)
+    except ValueError as exc:await routed_send(interaction,str(exc),ephemeral=True);return
+    await routed_send(interaction,f"`{number}` = `{' × '.join(map(str,factors)) if factors else '1'}`")
+
+@math_tools.command(name="stats",description="Calculate basic statistics for a list of numbers.")
+async def math_stats(interaction:discord.Interaction,numbers:str):
+    try:values=_parse_float_list(numbers)
+    except ValueError as exc:await routed_send(interaction,str(exc),ephemeral=True);return
+    ordered=sorted(values);count=len(values);total=math.fsum(values);mean=total/count;median=ordered[count//2] if count%2 else (ordered[count//2-1]+ordered[count//2])/2;variance=math.fsum((v-mean)**2 for v in values)/count
+    await send_text_result(interaction,f"Count: {count}\nSum: {total}\nMean: {mean}\nMedian: {median}\nMinimum: {ordered[0]}\nMaximum: {ordered[-1]}\nPopulation stdev: {math.sqrt(variance)}",filename="statistics.txt")
+
+@math_tools.command(name="percentage",description="Calculate a percentage or percentage change.")
+async def math_percentage(interaction:discord.Interaction,value:float,total:float,change_from:float|None=None):
+    if not all(math.isfinite(x) for x in (value,total)) or (change_from is not None and not math.isfinite(change_from)):await routed_send(interaction,"Values must be finite.",ephemeral=True);return
+    if total==0:await routed_send(interaction,"`total` cannot be zero.",ephemeral=True);return
+    text=f"{value} is **{value/total*100:.10g}%** of {total}."
+    if change_from is not None:text += " Percentage change from 0 is undefined." if change_from==0 else f" Change from {change_from}: **{((value-change_from)/abs(change_from)*100):.10g}%**."
+    await routed_send(interaction,text)
+
+
 bot.tree.add_command(text_tools)
 bot.tree.add_command(checksum_tools)
+bot.tree.add_command(math_tools)
 
 
 # ============================================================
@@ -4552,21 +5024,20 @@ def inspect_pdf(data: bytes, password: str = "") -> tuple[dict[str, Any], str]:
         report["metadata_error"] = str(exc)
     pages = []
     output = []
+    output_chars = 0
     for number, page in enumerate(reader.pages, 1):
         text = ""
         skipped = False
         try:
-            contents = page.get_contents()
-            if contents is not None:
-                stream = contents.get_data()
-                if len(stream) > 50 * 1024 * 1024:
-                    skipped = True
-                    text = "[Page skipped: content stream exceeds safety limit]"
-            if not skipped:
-                try:
-                    text = page.extract_text(extraction_mode="layout") or ""
-                except Exception:
-                    text = page.extract_text() or ""
+            # Do not call ContentStream.get_data() just to measure the page: that
+            # can itself decompress a hostile stream before the size check runs.
+            try:
+                text = page.extract_text(extraction_mode="layout") or ""
+            except Exception:
+                text = page.extract_text() or ""
+            if len(text) > MAX_PDF_PAGE_TEXT_CHARS:
+                text = text[:MAX_PDF_PAGE_TEXT_CHARS] + "\n[Page text truncated by safety limit]"
+                skipped = True
         except Exception as exc:
             text = f"[Extraction error: {exc}]"
         pages.append({
@@ -4576,9 +5047,18 @@ def inspect_pdf(data: bytes, password: str = "") -> tuple[dict[str, Any], str]:
             "text_characters": len(text),
             "skipped_for_size": skipped,
         })
-        output.append(f"\n===== PAGE {number} =====\n{text}")
+        page_block = f"\n===== PAGE {number} =====\n{text}"
+        output.append(page_block)
+        output_chars += len(page_block)
+        if output_chars >= MAX_PDF_TEXT_CHARS:
+            output.append("\n[PDF text extraction stopped at global safety limit]")
+            report["text_truncated"] = True
+            break
     report["pages"] = pages
-    return report, "".join(output)
+    combined = "".join(output)
+    if len(combined) > MAX_PDF_TEXT_CHARS:
+        combined = combined[:MAX_PDF_TEXT_CHARS] + "\n[PDF text truncated]"
+    return report, combined
 
 
 def inspect_docx(data: bytes) -> tuple[dict[str, Any], str]:
@@ -4592,18 +5072,72 @@ def inspect_docx(data: bytes) -> tuple[dict[str, Any], str]:
         "identifier", "language", "last_modified_by", "version", "revision", "created", "modified", "last_printed",
     ]
     core = {name: json_safe(getattr(props, name, None)) for name in prop_names}
-    paragraphs = [p.text for p in document.paragraphs]
+    paragraphs = []
+    text_chars = 0
+    truncated = False
+    for paragraph in document.paragraphs:
+        if len(paragraphs) >= MAX_OFFICE_ITEMS or text_chars >= MAX_OFFICE_TEXT_CHARS:
+            truncated = True
+            break
+        value = paragraph.text
+        remaining = MAX_OFFICE_TEXT_CHARS - text_chars
+        if len(value) > remaining:
+            value = value[:remaining]
+            truncated = True
+        paragraphs.append(value)
+        text_chars += len(value)
+
     tables = []
     text_parts = ["\n".join(paragraphs)]
+    table_items = 0
     for table_no, table in enumerate(document.tables, 1):
-        rows = [[cell.text for cell in row.cells] for row in table.rows]
+        if table_items >= MAX_OFFICE_ITEMS or text_chars >= MAX_OFFICE_TEXT_CHARS:
+            truncated = True
+            break
+        rows = []
+        for row in table.rows:
+            if table_items >= MAX_OFFICE_ITEMS or text_chars >= MAX_OFFICE_TEXT_CHARS:
+                truncated = True
+                break
+            values = [cell.text for cell in row.cells]
+            row_text = " | ".join(values)
+            remaining = MAX_OFFICE_TEXT_CHARS - text_chars
+            if len(row_text) > remaining:
+                row_text = row_text[:remaining]
+                values = [row_text]
+                truncated = True
+            rows.append(values)
+            text_chars += len(row_text)
+            table_items += 1
         tables.append({"table": table_no, "rows": rows})
         text_parts.append(f"\n===== TABLE {table_no} =====\n" + "\n".join(" | ".join(r) for r in rows))
     headers = []
     footers = []
+    # Headers/footers were previously outside the report limits. A document
+    # with many sections or huge header text could therefore bypass the same
+    # caps applied to body paragraphs and tables.
+    section_items = 0
     for section_no, section in enumerate(document.sections, 1):
-        headers.append({"section": section_no, "text": "\n".join(p.text for p in section.header.paragraphs)})
-        footers.append({"section": section_no, "text": "\n".join(p.text for p in section.footer.paragraphs)})
+        if text_chars >= MAX_OFFICE_TEXT_CHARS or section_items >= MAX_OFFICE_ITEMS:
+            truncated = True
+            break
+        for destination, paragraphs in (
+            (headers, section.header.paragraphs),
+            (footers, section.footer.paragraphs),
+        ):
+            value = "\n".join(paragraph.text for paragraph in paragraphs)
+            remaining = max(0, MAX_OFFICE_TEXT_CHARS - text_chars)
+            if len(value) > remaining:
+                value = value[:remaining]
+                truncated = True
+            destination.append({"section": section_no, "text": value})
+            text_chars += len(value)
+            section_items += 1
+            if text_chars >= MAX_OFFICE_TEXT_CHARS or section_items >= MAX_OFFICE_ITEMS:
+                truncated = True
+                break
+        if truncated and (text_chars >= MAX_OFFICE_TEXT_CHARS or section_items >= MAX_OFFICE_ITEMS):
+            break
     return {
         "core_properties": core,
         "paragraph_count": len(paragraphs),
@@ -4614,7 +5148,8 @@ def inspect_docx(data: bytes) -> tuple[dict[str, Any], str]:
         "tables": tables,
         "headers": headers,
         "footers": footers,
-    }, "\n".join(text_parts)
+        "truncated": truncated,
+    }, "\n".join(text_parts)[:MAX_OFFICE_TEXT_CHARS]
 
 
 def inspect_xlsx(data: bytes) -> tuple[dict[str, Any], str]:
@@ -4637,13 +5172,17 @@ def inspect_xlsx(data: bytes) -> tuple[dict[str, Any], str]:
             "sheets": [],
         }
         extracted: list[str] = []
+        extracted_chars = 0
         total_cells = 0
+        report_cells = 0
         for sheet in workbook.worksheets:
             merged_ranges: list[str] = []
             merged = getattr(sheet, "merged_cells", None)
             if merged is not None:
                 try:
-                    merged_ranges = [str(v) for v in merged.ranges]
+                    merged_ranges = [str(v) for v in list(merged.ranges)[:MAX_OFFICE_ITEMS]]
+                    if len(getattr(merged, "ranges", ())) > MAX_OFFICE_ITEMS:
+                        report["merged_cells_truncated"] = True
                 except Exception:
                     pass
             sheet_info = {
@@ -4654,34 +5193,81 @@ def inspect_xlsx(data: bytes) -> tuple[dict[str, Any], str]:
                 "merged_cells": merged_ranges,
                 "cells": [],
             }
-            extracted.append(f"\n===== SHEET: {sheet.title} =====\n")
+            header = f"\n===== SHEET: {sheet.title} =====\n"
+            if extracted_chars < MAX_OFFICE_TEXT_CHARS:
+                remaining = MAX_OFFICE_TEXT_CHARS - extracted_chars
+                piece = header[:remaining]
+                extracted.append(piece)
+                extracted_chars += len(piece)
+
+            stop_scan = False
             for row in sheet.iter_rows():
-                display = []
+                display: list[str] = []
                 for cell in row:
                     if cell.value is None:
                         continue
-                    total_cells += 1
-                    if total_cells > 200000:
+                    if total_cells >= MAX_XLSX_CELLS:
                         sheet_info["truncated"] = True
+                        report["cell_limit_reached"] = True
+                        stop_scan = True
                         break
-                    info = {
-                        "coordinate": cell.coordinate,
-                        "value": json_safe(cell.value),
-                        "data_type": getattr(cell, "data_type", None),
-                        "number_format": getattr(cell, "number_format", None),
-                        "style_id": getattr(cell, "style_id", None),
-                    }
-                    sheet_info["cells"].append(info)
-                    display.append(f"{cell.coordinate}={cell.value}")
-                if display:
-                    extracted.append(" | ".join(display))
-                if total_cells > 200000:
+                    total_cells += 1
+
+                    safe_value = json_safe(cell.value)
+                    if report_cells < MAX_XLSX_REPORT_CELLS:
+                        info = {
+                            "coordinate": cell.coordinate,
+                            "value": safe_value,
+                            "data_type": getattr(cell, "data_type", None),
+                            "number_format": getattr(cell, "number_format", None),
+                            "style_id": getattr(cell, "style_id", None),
+                        }
+                        sheet_info["cells"].append(info)
+                        report_cells += 1
+                    else:
+                        report["cell_report_truncated"] = True
+
+                    if (
+                        extracted_chars >= MAX_OFFICE_TEXT_CHARS
+                        and report_cells >= MAX_XLSX_REPORT_CELLS
+                    ):
+                        # Both useful outputs have reached their limits. There is
+                        # no value in iterating tens of thousands more cells only
+                        # to discard them.
+                        report["scan_truncated"] = True
+                        stop_scan = True
+                        break
+
+                    if extracted_chars < MAX_OFFICE_TEXT_CHARS:
+                        display_value = str(safe_value)
+                        remaining = MAX_OFFICE_TEXT_CHARS - extracted_chars
+                        # Leave room for coordinate/separator overhead and never
+                        # let a single pathological cell create a huge row string.
+                        display_value = display_value[: min(len(display_value), max(0, remaining), 50_000)]
+                        display.append(f"{cell.coordinate}={display_value}")
+
+                if display and extracted_chars < MAX_OFFICE_TEXT_CHARS:
+                    row_text = " | ".join(display) + "\n"
+                    remaining = MAX_OFFICE_TEXT_CHARS - extracted_chars
+                    piece = row_text[:remaining]
+                    extracted.append(piece)
+                    extracted_chars += len(piece)
+                    if len(piece) < len(row_text):
+                        report["text_truncated"] = True
+                if stop_scan:
                     break
+                if extracted_chars >= MAX_OFFICE_TEXT_CHARS:
+                    report["text_truncated"] = True
+                    # Continue collecting a bounded cell report, but avoid
+                    # constructing any further extracted-text strings.
+
             report["sheets"].append(sheet_info)
-            if total_cells > 200000:
-                report["cell_limit_reached"] = True
+            if stop_scan:
                 break
-        return report, "\n".join(extracted)
+        extracted_text = "".join(extracted)
+        if report.get("text_truncated"):
+            extracted_text = extracted_text[:MAX_OFFICE_TEXT_CHARS] + "\n[Spreadsheet text truncated]"
+        return report, extracted_text
     finally:
         workbook.close()
 
@@ -4703,16 +5289,32 @@ def inspect_pptx(data: bytes) -> tuple[dict[str, Any], str]:
         "slides": [],
     }
     extracted = []
+    text_chars = 0
+    item_count = 0
+    truncated = False
     for number, slide in enumerate(presentation.slides, 1):
         texts = []
         for shape in slide.shapes:
+            if item_count >= MAX_OFFICE_ITEMS or text_chars >= MAX_OFFICE_TEXT_CHARS:
+                truncated = True
+                break
             if hasattr(shape, "text"):
                 value = shape.text.strip()
                 if value:
+                    remaining = MAX_OFFICE_TEXT_CHARS - text_chars
+                    if len(value) > remaining:
+                        value = value[:remaining]
+                        truncated = True
                     texts.append(value)
+                    text_chars += len(value)
+                    item_count += 1
         report["slides"].append({"slide": number, "text": texts})
         extracted.append(f"\n===== SLIDE {number} =====\n" + "\n".join(texts))
-    return report, "\n".join(extracted)
+        if truncated:
+            break
+    if truncated:
+        report["truncated"] = True
+    return report, "\n".join(extracted)[:MAX_OFFICE_TEXT_CHARS]
 
 
 def inspect_image(data: bytes) -> dict[str, Any]:
@@ -4932,29 +5534,68 @@ def inspect_jar(data: bytes) -> dict[str, Any]:
 
 
 def decode_modified_utf8(data: bytes) -> str:
+    """Decode Java modified UTF-8 with strict continuation validation.
+
+    Unlike normal UTF-8, Java encodes NUL as C0 80 and permits UTF-16
+    surrogate code units which are combined below. Invalid continuation bytes
+    and other overlong two/three-byte forms are rejected instead of being
+    silently accepted.
+    """
     units: list[int] = []
-    i = 0
-    while i < len(data):
-        b1 = data[i]
-        if b1 <= 0x7F:
-            units.append(b1); i += 1
-        elif b1 & 0xE0 == 0xC0:
-            if i + 1 >= len(data): raise ValueError("Truncated modified UTF-8.")
-            units.append(((b1 & 0x1F) << 6) | (data[i+1] & 0x3F)); i += 2
-        elif b1 & 0xF0 == 0xE0:
-            if i + 2 >= len(data): raise ValueError("Truncated modified UTF-8.")
-            units.append(((b1 & 0x0F) << 12) | ((data[i+1] & 0x3F) << 6) | (data[i+2] & 0x3F)); i += 3
-        else:
-            raise ValueError("Invalid modified UTF-8.")
+    index = 0
+    while index < len(data):
+        first = data[index]
+        if 0x01 <= first <= 0x7F:
+            units.append(first)
+            index += 1
+            continue
+        if first == 0x00:
+            raise ValueError("Raw NUL is invalid in modified UTF-8; expected C0 80.")
+        if 0xC0 <= first <= 0xDF:
+            if index + 1 >= len(data):
+                raise ValueError("Truncated modified UTF-8.")
+            second = data[index + 1]
+            if not 0x80 <= second <= 0xBF:
+                raise ValueError("Invalid modified UTF-8 continuation byte.")
+            value = ((first & 0x1F) << 6) | (second & 0x3F)
+            if value == 0:
+                if first != 0xC0 or second != 0x80:
+                    raise ValueError("Invalid modified UTF-8 NUL encoding.")
+            elif value < 0x80:
+                raise ValueError("Overlong modified UTF-8 sequence.")
+            units.append(value)
+            index += 2
+            continue
+        if 0xE0 <= first <= 0xEF:
+            if index + 2 >= len(data):
+                raise ValueError("Truncated modified UTF-8.")
+            second, third = data[index + 1], data[index + 2]
+            if not (0x80 <= second <= 0xBF and 0x80 <= third <= 0xBF):
+                raise ValueError("Invalid modified UTF-8 continuation byte.")
+            value = ((first & 0x0F) << 12) | ((second & 0x3F) << 6) | (third & 0x3F)
+            if value < 0x800:
+                raise ValueError("Overlong modified UTF-8 sequence.")
+            units.append(value)
+            index += 3
+            continue
+        raise ValueError("Invalid modified UTF-8 leading byte.")
+
     result: list[str] = []
-    i = 0
-    while i < len(units):
-        value = units[i]
-        if 0xD800 <= value <= 0xDBFF and i + 1 < len(units) and 0xDC00 <= units[i+1] <= 0xDFFF:
-            codepoint = 0x10000 + ((value - 0xD800) << 10) + (units[i+1] - 0xDC00)
-            result.append(chr(codepoint)); i += 2
-        else:
-            result.append(chr(value)); i += 1
+    index = 0
+    while index < len(units):
+        value = units[index]
+        if 0xD800 <= value <= 0xDBFF:
+            if index + 1 >= len(units) or not 0xDC00 <= units[index + 1] <= 0xDFFF:
+                raise ValueError("Unpaired high surrogate in modified UTF-8.")
+            low = units[index + 1]
+            codepoint = 0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00)
+            result.append(chr(codepoint))
+            index += 2
+            continue
+        if 0xDC00 <= value <= 0xDFFF:
+            raise ValueError("Unpaired low surrogate in modified UTF-8.")
+        result.append(chr(value))
+        index += 1
     return "".join(result)
 
 
@@ -5510,6 +6151,53 @@ async def file_extract(interaction: discord.Interaction, attachment: discord.Att
         await routed_send(interaction, f"Extraction failed: {exc}", ephemeral=True)
 
 
+@file_tools.command(name="compare",description="Compare two files by size, SHA-256 and byte differences.")
+async def file_compare(interaction:discord.Interaction,first:discord.Attachment,second:discord.Attachment):
+    await routed_defer(interaction,ephemeral=True,thinking=True); maximum=25*1024*1024
+    try:left,right=await asyncio.gather(read_attachment_checked(first,maximum=maximum),read_attachment_checked(second,maximum=maximum))
+    except ValueError as exc:await routed_send(interaction,str(exc),ephemeral=True);return
+    def compare_bytes():
+        same=left==right;first_diff=None;differences=0;shared=min(len(left),len(right))
+        if not same:
+            for i in range(shared):
+                if left[i]!=right[i]:differences+=1;first_diff=i if first_diff is None else first_diff
+            differences+=abs(len(left)-len(right))
+            if first_diff is None and len(left)!=len(right):first_diff=shared
+        return same,first_diff,differences,hashlib.sha256(left).hexdigest(),hashlib.sha256(right).hexdigest()
+    same,fd,diffs,h1,h2=await run_blocking(compare_bytes)
+    await send_text_result(interaction,f"First: {first.filename} ({len(left):,} bytes)\nSecond: {second.filename} ({len(right):,} bytes)\nIdentical: {same}\nDiffering bytes/length: {diffs:,}\nFirst difference: {'none' if fd is None else f'0x{fd:X} ({fd})'}\n\nSHA-256 first:  {h1}\nSHA-256 second: {h2}",filename="file_compare.txt")
+
+@file_tools.command(name="hexdump",description="Show a bounded hexadecimal/ASCII view of a file.")
+async def file_hexdump(interaction:discord.Interaction,attachment:discord.Attachment,offset:int=0,length:int=512):
+    if offset<0 or not 1<=length<=4096:await routed_send(interaction,"Offset must be >= 0 and length must be 1-4096 bytes.",ephemeral=True);return
+    try:data=await read_attachment_checked(attachment,maximum=25*1024*1024)
+    except ValueError as exc:await routed_send(interaction,str(exc),ephemeral=True);return
+    if offset>=len(data):await routed_send(interaction,f"Offset is beyond the end of the {len(data):,}-byte file.",ephemeral=True);return
+    chunk=data[offset:offset+length];lines=[]
+    for rel in range(0,len(chunk),16):
+        row=chunk[rel:rel+16];hexp=" ".join(f"{b:02X}" for b in row);asc="".join(chr(b) if 32<=b<=126 else "." for b in row);lines.append(f"{offset+rel:08X}  {hexp:<47}  |{asc}|")
+    await send_text_result(interaction,"\n".join(lines),filename="hexdump.txt")
+
+@file_tools.command(name="entropy",description="Calculate Shannon entropy and byte distribution for a file.")
+async def file_entropy(interaction:discord.Interaction,attachment:discord.Attachment):
+    await routed_defer(interaction,ephemeral=True,thinking=True)
+    try:data=await read_attachment_checked(attachment,maximum=50*1024*1024)
+    except ValueError as exc:await routed_send(interaction,str(exc),ephemeral=True);return
+    def analyze():
+        c=collections.Counter(data);n=len(data);e=0.0 if not n else -sum((v/n)*math.log2(v/n) for v in c.values());return e,c.most_common(16),len(c)
+    entropy,top,distinct=await run_blocking(analyze);lines=[f"Size: {len(data):,} bytes",f"Entropy: {entropy:.6f} bits/byte",f"Distinct byte values: {distinct}","","Most common bytes:"];lines += [f"0x{b:02X}: {c:,} ({c/max(1,len(data))*100:.3f}%)" for b,c in top]
+    await send_text_result(interaction,"\n".join(lines),filename="file_entropy.txt")
+
+@file_tools.command(name="strings",description="Extract printable ASCII strings from a binary file.")
+async def file_strings(interaction:discord.Interaction,attachment:discord.Attachment):
+    await routed_defer(interaction,ephemeral=True,thinking=True)
+    try:data=await read_attachment_checked(attachment,maximum=50*1024*1024)
+    except ValueError as exc:await routed_send(interaction,str(exc),ephemeral=True);return
+    strings=await run_blocking(extract_binary_strings,data)
+    if not strings:await routed_send(interaction,"No printable ASCII strings of length >= 4 were found.",ephemeral=True);return
+    await send_text_result(interaction,"\n".join(f"0x{x['offset']:08X}  {x['text']}" for x in strings),filename="strings.txt")
+
+
 bot.tree.add_command(file_tools)
 
 
@@ -5834,6 +6522,9 @@ _SOUND_SCAN_GENERATION = 0
 _SOUND_SCAN_STARTED_AT = 0.0
 _SOUND_SCAN_FINISHED_AT = 0.0
 _SOUND_SCAN_THREAD: Optional[threading.Thread] = None
+# Cache unchanged shortcut resolutions so a refresh does not spawn one
+# PowerShell process per .lnk again. Keyed by resolved shortcut path + stat.
+_SOUND_SHORTCUT_CACHE: dict[str, tuple[int, int, Optional[Path]]] = {}
 
 
 def _sound_sort_key(entry: SoundEntry):
@@ -5939,7 +6630,7 @@ def _add_sound_entry(
         size = resolved.stat().st_size
     except OSError:
         return True
-    folder = _sound_folder_from_label(final_label, origin)
+    folder = _sound_folder_from_label(label, origin)
     entries.append(SoundEntry(final_label, resolved, origin, size, folder))
     return len(entries) < MAX_SOUND_CATALOG_FILES
 
@@ -6014,11 +6705,41 @@ def _resolve_file_url_shortcut(path: Path) -> Optional[Path]:
 
 def _resolve_sound_shortcut(path: Path) -> Optional[Path]:
     suffix = path.suffix.casefold()
-    if suffix == ".lnk":
-        return _resolve_windows_lnk(path)
-    if suffix == ".url":
-        return _resolve_file_url_shortcut(path)
-    return None
+    if suffix not in {".lnk", ".url"}:
+        return None
+
+    try:
+        resolved_shortcut = path.expanduser().resolve(strict=True)
+        stat = resolved_shortcut.stat()
+        cache_key = os.path.normcase(str(resolved_shortcut))
+        fingerprint = (int(stat.st_mtime_ns), int(stat.st_size))
+    except (OSError, RuntimeError):
+        return None
+
+    with _SOUND_CATALOG_LOCK:
+        cached = _SOUND_SHORTCUT_CACHE.get(cache_key)
+        if cached is not None and cached[:2] == fingerprint:
+            return cached[2]
+
+    target = (
+        _resolve_windows_lnk(resolved_shortcut)
+        if suffix == ".lnk"
+        else _resolve_file_url_shortcut(resolved_shortcut)
+    )
+
+    with _SOUND_CATALOG_LOCK:
+        # Do not cache failed resolutions forever: a network drive or Windows
+        # shell service can be temporarily unavailable and recover later.
+        if target is not None:
+            _SOUND_SHORTCUT_CACHE[cache_key] = (fingerprint[0], fingerprint[1], target)
+        else:
+            _SOUND_SHORTCUT_CACHE.pop(cache_key, None)
+        # Keep stale/deleted shortcut entries from growing forever across many refreshes.
+        if len(_SOUND_SHORTCUT_CACHE) > MAX_SOUND_SHORTCUTS * 2:
+            for stale_key in list(_SOUND_SHORTCUT_CACHE)[: len(_SOUND_SHORTCUT_CACHE) - MAX_SOUND_SHORTCUTS]:
+                _SOUND_SHORTCUT_CACHE.pop(stale_key, None)
+
+    return target
 
 
 def _scan_audio_target_directory(
@@ -6029,21 +6750,28 @@ def _scan_audio_target_directory(
     label_counts: dict[str, int],
     visited_dirs: set[str],
     warnings: list[str],
+    shortcut_budget: Optional[dict[str, int]] = None,
     depth: int = 0,
     relative_prefix: Path = Path(),
 ) -> None:
     if depth > MAX_SOUND_SCAN_DEPTH or len(entries) >= MAX_SOUND_CATALOG_FILES:
         return
+    shortcut_budget = shortcut_budget if shortcut_budget is not None else {"count": 0}
     try:
         resolved_root = root.expanduser().resolve(strict=True)
         if not resolved_root.is_dir():
             return
     except (OSError, RuntimeError):
         return
+
+    # Track only ancestors for this branch. This prevents cycles while allowing
+    # two separate shortcut aliases to expose the same physical folder.
     key = os.path.normcase(str(resolved_root))
-    if key in visited_dirs:
+    branch_visited = set(visited_dirs)
+    if key in branch_visited:
         return
-    visited_dirs.add(key)
+    branch_visited.add(key)
+
     try:
         children = list(resolved_root.iterdir())
     except OSError as exc:
@@ -6052,6 +6780,7 @@ def _scan_audio_target_directory(
 
     audio_children: list[tuple[int, Path, Path]] = []
     directory_children: list[Path] = []
+    shortcut_children: list[Path] = []
     for child in children:
         audio = _usable_sound_file(child)
         if audio is not None:
@@ -6059,6 +6788,9 @@ def _scan_audio_target_directory(
                 audio_children.append((audio.stat().st_size, child, audio))
             except OSError:
                 pass
+            continue
+        if child.suffix.casefold() in {".lnk", ".url"}:
+            shortcut_children.append(child)
             continue
         try:
             if child.is_dir():
@@ -6079,6 +6811,49 @@ def _scan_audio_target_directory(
             origin=f"folder shortcut: {source_name}",
         )
 
+    # Follow shortcuts nested inside a shortcut-target folder too. Explorer
+    # libraries often contain chains such as Music.lnk -> folder -> Album.lnk.
+    for child in sorted(shortcut_children, key=lambda p: p.name.casefold()):
+        if len(entries) >= MAX_SOUND_CATALOG_FILES:
+            return
+        shortcut_budget["count"] = shortcut_budget.get("count", 0) + 1
+        if shortcut_budget["count"] > MAX_SOUND_SHORTCUTS:
+            warnings.append(f"Shortcut scan stopped after {MAX_SOUND_SHORTCUTS} shortcuts")
+            return
+        target = _resolve_sound_shortcut(child)
+        logical = relative_prefix / child.stem
+        if target is None:
+            warnings.append(f"Could not resolve nested shortcut: {source_name} » {(relative_prefix / child.name).as_posix()}")
+            continue
+        audio_target = _usable_sound_file(target)
+        if audio_target is not None:
+            _add_sound_entry(
+                entries,
+                label_counts,
+                path=audio_target,
+                label=f"{source_name} » {logical.as_posix()}",
+                origin=f"nested shortcut: {source_name}",
+            )
+            continue
+        try:
+            target_is_dir = target.expanduser().resolve(strict=True).is_dir()
+        except (OSError, RuntimeError):
+            target_is_dir = False
+        if target_is_dir:
+            _scan_audio_target_directory(
+                target,
+                source_name=source_name,
+                entries=entries,
+                label_counts=label_counts,
+                visited_dirs=branch_visited,
+                warnings=warnings,
+                shortcut_budget=shortcut_budget,
+                depth=depth + 1,
+                relative_prefix=logical,
+            )
+        else:
+            warnings.append(f"Nested shortcut target is not a supported audio file/folder: {child.name}")
+
     for child in sorted(directory_children, key=lambda p: p.name.casefold()):
         if len(entries) >= MAX_SOUND_CATALOG_FILES:
             return
@@ -6087,8 +6862,9 @@ def _scan_audio_target_directory(
             source_name=source_name,
             entries=entries,
             label_counts=label_counts,
-            visited_dirs=visited_dirs,
+            visited_dirs=branch_visited,
             warnings=warnings,
+            shortcut_budget=shortcut_budget,
             depth=depth + 1,
             relative_prefix=relative_prefix / child.name,
         )
@@ -6098,7 +6874,6 @@ def _build_sound_catalog(progress_callback=None) -> tuple[tuple[SoundEntry, ...]
     entries: list[SoundEntry] = _ProgressSoundList(progress_callback)
     labels: dict[str, int] = {}
     warnings: list[str] = []
-    visited_dirs: set[str] = set()
 
     # Real audio files beside the bot are indexed first.  Each discovered entry
     # is published immediately; the visible cache is always sorted by size.
@@ -6127,21 +6902,38 @@ def _build_sound_catalog(progress_callback=None) -> tuple[tuple[SoundEntry, ...]
         warnings.append("mp3shortcuts exists but is not a directory")
         return tuple(sorted(entries, key=_sound_sort_key)), tuple(warnings)
 
-    shortcut_count = 0
+    shortcut_budget = {"count": 0}
 
-    def scan_container(directory: Path, depth: int = 0) -> None:
-        nonlocal shortcut_count
+    def scan_container(
+        directory: Path,
+        depth: int = 0,
+        logical_prefix: Path = Path(),
+        ancestors: Optional[set[str]] = None,
+    ) -> None:
+        """Scan the logical mp3shortcuts tree without losing alias paths.
+
+        `directory.resolve()` can jump to a junction/symlink target outside the
+        mp3shortcuts folder. `logical_prefix` preserves what the user actually
+        sees in the shortcut tree, while the per-branch ancestor set prevents
+        cycles without suppressing a second legitimate alias to the same folder.
+        """
         if depth > MAX_SOUND_SCAN_DEPTH or len(entries) >= MAX_SOUND_CATALOG_FILES:
             return
         try:
             resolved_directory = directory.resolve(strict=True)
+            if not resolved_directory.is_dir():
+                return
+            directory_key = os.path.normcase(str(resolved_directory))
+            branch_ancestors = set(ancestors or ())
+            if directory_key in branch_ancestors:
+                warnings.append(f"Skipped cyclic sound directory: {(logical_prefix or Path('.')).as_posix()}")
+                return
+            branch_ancestors.add(directory_key)
             raw_children = list(resolved_directory.iterdir())
         except (OSError, RuntimeError) as exc:
             warnings.append(f"Cannot scan mp3shortcuts item: {type(exc).__name__}")
             return
 
-        # Process immediately-available audio from this directory from smallest
-        # to largest before following shortcuts/subdirectories.
         audio_children: list[tuple[int, Path, Path]] = []
         other_children: list[Path] = []
         for item in raw_children:
@@ -6157,10 +6949,7 @@ def _build_sound_catalog(progress_callback=None) -> tuple[tuple[SoundEntry, ...]
         for _, item, audio in sorted(audio_children, key=lambda value: (value[0], value[1].name.casefold())):
             if len(entries) >= MAX_SOUND_CATALOG_FILES:
                 return
-            try:
-                rel = item.relative_to(shortcut_root)
-            except ValueError:
-                rel = Path(item.name)
+            rel = logical_prefix / item.name
             _add_sound_entry(
                 entries,
                 labels,
@@ -6175,13 +6964,14 @@ def _build_sound_catalog(progress_callback=None) -> tuple[tuple[SoundEntry, ...]
 
             suffix = item.suffix.casefold()
             if suffix in {".lnk", ".url"}:
-                shortcut_count += 1
-                if shortcut_count > MAX_SOUND_SHORTCUTS:
+                shortcut_budget["count"] += 1
+                if shortcut_budget["count"] > MAX_SOUND_SHORTCUTS:
                     warnings.append(f"Shortcut scan stopped after {MAX_SOUND_SHORTCUTS} shortcuts")
                     return
                 target = _resolve_sound_shortcut(item)
+                logical_shortcut = logical_prefix / item.stem
                 if target is None:
-                    warnings.append(f"Could not resolve shortcut: {item.name}")
+                    warnings.append(f"Could not resolve shortcut: {(logical_prefix / item.name).as_posix()}")
                     continue
                 audio_target = _usable_sound_file(target)
                 if audio_target is not None:
@@ -6189,8 +6979,8 @@ def _build_sound_catalog(progress_callback=None) -> tuple[tuple[SoundEntry, ...]
                         entries,
                         labels,
                         path=audio_target,
-                        label=item.stem,
-                        origin=f"shortcut: {item.name}",
+                        label=f"mp3shortcuts » {logical_shortcut.as_posix()}",
+                        origin=f"shortcut: {(logical_prefix / item.name).as_posix()}",
                     )
                     continue
                 try:
@@ -6198,16 +6988,24 @@ def _build_sound_catalog(progress_callback=None) -> tuple[tuple[SoundEntry, ...]
                 except (OSError, RuntimeError):
                     target_is_dir = False
                 if target_is_dir:
+                    # Use a fresh visited set per shortcut alias. Two shortcuts
+                    # pointing at the same real folder should both remain visible
+                    # in the command hierarchy, while recursion inside each alias
+                    # is still protected against loops.
                     _scan_audio_target_directory(
                         target,
-                        source_name=item.stem,
+                        source_name=f"mp3shortcuts » {logical_shortcut.as_posix()}",
                         entries=entries,
                         label_counts=labels,
-                        visited_dirs=visited_dirs,
+                        visited_dirs=set(),
                         warnings=warnings,
+                        shortcut_budget=shortcut_budget,
                     )
                 else:
-                    warnings.append(f"Shortcut target is not a supported audio file/folder: {item.name}")
+                    warnings.append(
+                        f"Shortcut target is not a supported audio file/folder: "
+                        f"{(logical_prefix / item.name).as_posix()}"
+                    )
                 continue
 
             try:
@@ -6215,9 +7013,19 @@ def _build_sound_catalog(progress_callback=None) -> tuple[tuple[SoundEntry, ...]
             except OSError:
                 is_dir = False
             if is_dir:
-                scan_container(item, depth + 1)
+                scan_container(
+                    item,
+                    depth + 1,
+                    logical_prefix / item.name,
+                    branch_ancestors,
+                )
 
     scan_container(shortcut_root)
+    if len(entries) >= MAX_SOUND_CATALOG_FILES:
+        warnings.append(
+            f"Sound catalog reached its configured limit of {MAX_SOUND_CATALOG_FILES} files; "
+            "raise MAX_SOUND_CATALOG_FILES in .env to index more."
+        )
     return tuple(sorted(entries, key=_sound_sort_key)), tuple(warnings[:50])
 
 
@@ -6249,6 +7057,21 @@ def _sound_scan_worker(generation: int) -> None:
         _SOUND_SCAN_RUNNING = False
         _SOUND_SCAN_COMPLETE = True
         _SOUND_SCAN_FINISHED_AT = time.monotonic()
+        completed_count = len(_SOUND_CATALOG_CACHE)
+        completed_warnings = tuple(_SOUND_SCAN_WARNINGS)
+
+    logger.info(
+        "Background sound-library scan complete: %d sounds%s",
+        completed_count,
+        f" | warnings={len(completed_warnings)}" if completed_warnings else "",
+    )
+    if completed_count == 0:
+        logger.warning(
+            "Sound scan found no audio. Expected direct audio beside the script or local targets under %s",
+            SOUND_SHORTCUTS_DIRECTORY,
+        )
+    for warning in completed_warnings[:10]:
+        logger.warning("Sound scan: %s", warning)
 
 
 def start_sound_scan(force: bool = False) -> bool:
@@ -6341,7 +7164,7 @@ def _publish_on_demand(path: Path, label: str, origin: str) -> Optional[SoundEnt
     except OSError:
         return None
     base = _short_sound_label(label, resolved)
-    folder = _sound_folder_from_label(base, origin)
+    folder = _sound_folder_from_label(label, origin)
     entry = SoundEntry(base, resolved, origin, size, folder)
     with _SOUND_CATALOG_LOCK:
         _SOUND_CATALOG_INDEX[_sound_entry_key(entry)] = entry
@@ -6364,7 +7187,7 @@ def _find_sound_on_demand(name: str) -> list[SoundEntry]:
     visited_dirs: set[str] = set()
     nodes = 0
     shortcut_count = 0
-    max_nodes = 20000
+    max_nodes = min(max(MAX_SOUND_CATALOG_FILES * 2, 20000), 200000)
 
     def maybe_add(path: Path, label: str, origin: str) -> None:
         nonlocal matches
@@ -6501,73 +7324,6 @@ def _human_sound_size(size: int) -> str:
     return f"{size} B"
 
 
-def _parse_sound_range(value: str, total: int) -> tuple[int, int]:
-    if not value or value.casefold() in {"all", "any"}:
-        return 0, total
-    match = re.fullmatch(r"(\d+)\s*-\s*(\d+)", value.strip())
-    if not match:
-        return 0, total
-    start = max(0, int(match.group(1)) - 1)
-    end = min(total, int(match.group(2)))
-    if start >= end:
-        return 0, total
-    return start, end
-
-
-def _range_choices(names: list[str], noun: str) -> list[app_commands.Choice[str]]:
-    if not names:
-        return []
-    if len(names) <= SOUND_AUTOCOMPLETE_PAGE:
-        return [app_commands.Choice(name=f"All {noun} ({len(names)})", value="all")]
-    choices: list[app_commands.Choice[str]] = []
-    for start in range(0, len(names), SOUND_AUTOCOMPLETE_PAGE):
-        end = min(len(names), start + SOUND_AUTOCOMPLETE_PAGE)
-        first = names[start]
-        last = names[end - 1]
-        range_value = f"{start + 1}-{end}"
-        label = f"{noun.title()} {range_value} · {first[:25]} … {last[:25]}"
-        choices.append(app_commands.Choice(name=label[:100], value=range_value))
-        if len(choices) >= 25:
-            break
-    return choices
-
-
-SOUND_AUTOCOMPLETE_SECTION = SOUND_AUTOCOMPLETE_PAGE * SOUND_AUTOCOMPLETE_PAGE
-
-
-def _section_choices(names: list[str], noun: str) -> list[app_commands.Choice[str]]:
-    if not names:
-        return []
-    if len(names) <= SOUND_AUTOCOMPLETE_SECTION:
-        return [app_commands.Choice(name=f"All {noun} ({len(names)})", value="all")]
-    choices: list[app_commands.Choice[str]] = []
-    for start in range(0, len(names), SOUND_AUTOCOMPLETE_SECTION):
-        end = min(len(names), start + SOUND_AUTOCOMPLETE_SECTION)
-        first = names[start]
-        last = names[end - 1]
-        value = f"{start + 1}-{end}"
-        label = f"{noun.title()} section {value} · {first[:20]} … {last[:20]}"
-        choices.append(app_commands.Choice(name=label[:100], value=value))
-        if len(choices) >= 25:
-            break
-    return choices
-
-
-def _apply_section_and_group(items: list, section_value: str, group_value: str) -> list:
-    section_start, section_end = _parse_sound_range(section_value, len(items))
-    section_items = items[section_start:section_end]
-    group_start, group_end = _parse_sound_range(group_value, len(section_items))
-    return section_items[group_start:group_end]
-
-
-def _namespace_text(interaction: discord.Interaction, name: str) -> str:
-    try:
-        value = getattr(interaction.namespace, name, "")
-    except Exception:
-        return ""
-    return str(value or "").strip()
-
-
 def _folder_names(catalog: tuple[SoundEntry, ...]) -> list[str]:
     return sorted({entry.folder for entry in catalog}, key=str.casefold)
 
@@ -6589,36 +7345,18 @@ def _resolve_folder_selector(catalog: tuple[SoundEntry, ...], selector: str) -> 
     return selector
 
 
-def _entries_for_folder(catalog: tuple[SoundEntry, ...], folder: str) -> list[SoundEntry]:
-    if not folder:
-        return list(catalog)
-    resolved = _resolve_folder_selector(catalog, folder)
-    return [entry for entry in catalog if entry.folder.casefold() == resolved.casefold()]
-
-
 _FFMPEG_CACHE: Optional[str] = None
 
 
 def get_ffmpeg_executable() -> str:
-    """Return a working FFmpeg executable.
-
-    Search order:
-    1. FFMPEG_PATH from .env/environment
-    2. ffmpeg/ffmpeg.exe beside the bot script
-    3. ffmpeg/bin/ffmpeg.exe beside the bot script
-    4. PATH
-    """
     global _FFMPEG_CACHE
-
-    if _FFMPEG_CACHE:
+    if _FFMPEG_CACHE and os.path.isfile(_FFMPEG_CACHE):
         return _FFMPEG_CACHE
 
     candidates: list[str] = []
-
     configured = os.getenv("FFMPEG_PATH", "").strip().strip('"')
     if configured:
         candidates.append(configured)
-
     for local in (
         SCRIPT_DIRECTORY / "ffmpeg.exe",
         SCRIPT_DIRECTORY / "ffmpeg",
@@ -6626,24 +7364,20 @@ def get_ffmpeg_executable() -> str:
         SCRIPT_DIRECTORY / "ffmpeg" / "bin" / "ffmpeg",
     ):
         candidates.append(str(local))
-
     system_ffmpeg = shutil.which("ffmpeg")
     if system_ffmpeg:
         candidates.append(system_ffmpeg)
 
     seen: set[str] = set()
     failures: list[str] = []
-
     for candidate in candidates:
         candidate = os.path.abspath(os.path.expanduser(candidate))
         key = os.path.normcase(candidate)
         if key in seen:
             continue
         seen.add(key)
-
         if not os.path.isfile(candidate):
             continue
-
         try:
             probe = subprocess.run(
                 [candidate, "-version"],
@@ -6656,11 +7390,9 @@ def get_ffmpeg_executable() -> str:
         except (OSError, subprocess.SubprocessError) as exc:
             failures.append(f"{candidate}: {type(exc).__name__}")
             continue
-
         if probe.returncode == 0:
             _FFMPEG_CACHE = candidate
             return candidate
-
         failures.append(f"{candidate}: exit code {probe.returncode}")
 
     extra = f" Tested: {'; '.join(failures)}" if failures else ""
@@ -6681,7 +7413,6 @@ def get_voice_lock(guild_id: int) -> asyncio.Lock:
 def require_voice_control(interaction: discord.Interaction, voice) -> None:
     if interaction.guild is None or not isinstance(interaction.user, discord.Member):
         raise ValueError("Sound commands only work in servers.")
-    # Members with Move Members can administer the bot from another channel.
     if getattr(interaction.permissions, "move_members", False) or getattr(interaction.permissions, "administrator", False):
         return
     state = interaction.user.voice
@@ -6701,10 +7432,13 @@ def get_member_voice_channel(interaction: discord.Interaction):
 
 def check_voice_permissions(interaction: discord.Interaction, channel) -> None:
     guild = interaction.guild
-    if guild is None or guild.me is None: raise ValueError("Could not determine bot permissions.")
+    if guild is None or guild.me is None:
+        raise ValueError("Could not determine bot permissions.")
     permissions = channel.permissions_for(guild.me)
-    if not permissions.connect: raise ValueError("The bot cannot connect to that voice channel.")
-    if not permissions.speak: raise ValueError("The bot cannot speak in that voice channel.")
+    if not permissions.connect:
+        raise ValueError("The bot cannot connect to that voice channel.")
+    if not permissions.speak:
+        raise ValueError("The bot cannot speak in that voice channel.")
 
 
 class VoiceConnectionTimeout(ValueError):
@@ -6723,7 +7457,6 @@ async def _cleanup_voice_after_failure(guild: discord.Guild) -> None:
 
 async def _connect_voice_with_retries(channel, guild: discord.Guild):
     last_error: Exception | None = None
-
     for attempt in range(1, VOICE_CONNECT_RETRIES + 1):
         try:
             logger.info(
@@ -6738,42 +7471,33 @@ async def _connect_voice_with_retries(channel, guild: discord.Guild):
             LAST_VOICE_ERRORS.pop(guild.id, None)
             logger.info("Voice connection established for guild=%s channel=%s", guild.id, channel.id)
             return voice
-
         except asyncio.TimeoutError as exc:
             last_error = exc
             message = (
                 f"Discord voice connection timed out after {VOICE_CONNECT_TIMEOUT}s "
-                f"(attempt {attempt}/{VOICE_CONNECT_RETRIES}). The Discord gateway handshake "
-                "succeeded, but the media connection did not finish. This is usually a "
-                "UDP/firewall/VPN/NAT problem, not an audio-file or FFmpeg problem."
+                f"(attempt {attempt}/{VOICE_CONNECT_RETRIES}). The media connection did not finish; "
+                "check UDP/firewall/VPN/NAT connectivity."
             )
             LAST_VOICE_ERRORS[guild.id] = message
             logger.warning(message)
             await _cleanup_voice_after_failure(guild)
-
         except Exception as exc:
             last_error = exc
-            message = f"{type(exc).__name__}: {exc}"
-            LAST_VOICE_ERRORS[guild.id] = message
+            LAST_VOICE_ERRORS[guild.id] = f"{type(exc).__name__}: {exc}"
             logger.exception("Discord voice connection failed for guild=%s channel=%s", guild.id, channel.id)
             await _cleanup_voice_after_failure(guild)
-            # Non-timeout failures usually will not improve by retrying many times.
             if not isinstance(exc, discord.HTTPException):
                 break
-
         if attempt < VOICE_CONNECT_RETRIES:
             await asyncio.sleep(min(1.5 * attempt, 4.0))
 
     if isinstance(last_error, asyncio.TimeoutError):
         raise VoiceConnectionTimeout(
             "Voice connection timed out before playback started. Discord voice uses UDP; "
-            "allow Python through Windows Firewall and temporarily disable any VPN/proxy "
-            "that blocks UDP, then try again. Run /sound diagnose for details."
+            "check Windows Firewall/VPN/network settings and run /sound diagnose."
         ) from last_error
-
     if last_error is not None:
         raise ValueError(f"Voice connection failed: {type(last_error).__name__}: {last_error}") from last_error
-
     raise ValueError("Voice connection failed for an unknown reason.")
 
 
@@ -6782,24 +7506,18 @@ async def get_or_connect_voice(interaction: discord.Interaction):
     check_voice_permissions(interaction, channel)
     guild = interaction.guild
     assert guild is not None
-
     voice = guild.voice_client
-
     if voice is None:
         return await _connect_voice_with_retries(channel, guild)
-
     if not voice.is_connected():
         await _cleanup_voice_after_failure(guild)
         return await _connect_voice_with_retries(channel, guild)
-
-    if voice.channel.id != channel.id:
+    if voice.channel is None or voice.channel.id != channel.id:
         if not (
             getattr(interaction.permissions, "move_members", False)
             or getattr(interaction.permissions, "administrator", False)
         ):
-            raise ValueError(
-                "The bot is already in another voice channel. You need Move Members to move it."
-            )
+            raise ValueError("The bot is already in another voice channel. You need Move Members to move it.")
         try:
             await voice.move_to(channel, timeout=float(VOICE_CONNECT_TIMEOUT))
         except asyncio.TimeoutError as exc:
@@ -6807,132 +7525,29 @@ async def get_or_connect_voice(interaction: discord.Interaction):
             raise VoiceConnectionTimeout(
                 "Timed out while moving the bot between voice channels. Check the network/firewall and try again."
             ) from exc
-
     return voice
 
 
-async def sound_folder_section_autocomplete(interaction: discord.Interaction, current: str):
-    start_sound_scan()
-    folders = _folder_names(get_sound_catalog())
-    choices = _section_choices(folders, "folders")
-    folded = current.casefold().strip()
-    if folded:
-        choices = [choice for choice in choices if folded in choice.name.casefold() or folded in str(choice.value).casefold()]
-    return choices[:25]
+def _entries_for_folder(catalog: tuple[SoundEntry, ...], folder: str) -> list[SoundEntry]:
+    folder = folder.strip()
+    if not folder:
+        return list(catalog)
+    resolved = _resolve_folder_selector(catalog, folder)
+    folded = resolved.casefold()
+    return [entry for entry in catalog if entry.folder.casefold() == folded]
 
 
-async def sound_folder_group_autocomplete(interaction: discord.Interaction, current: str):
-    start_sound_scan()
-    folders = _folder_names(get_sound_catalog())
-    section = _namespace_text(interaction, "folder_section")
-    section_start, section_end = _parse_sound_range(section, len(folders))
-    section_folders = folders[section_start:section_end]
-    choices = _range_choices(section_folders, "folders")
-    folded = current.casefold().strip()
-    if folded:
-        choices = [choice for choice in choices if folded in choice.name.casefold() or folded in str(choice.value).casefold()]
-    return choices[:25]
+def _namespace_text(interaction: discord.Interaction, name: str) -> str:
+    namespace = getattr(interaction, "namespace", None)
+    if namespace is None:
+        return ""
+    try:
+        value = getattr(namespace, name, "")
+    except Exception:
+        return ""
+    return str(value or "")
 
 
-async def sound_folder_autocomplete(interaction: discord.Interaction, current: str):
-    start_sound_scan()
-    folders = _folder_names(get_sound_catalog())
-    section = _namespace_text(interaction, "folder_section")
-    group = _namespace_text(interaction, "folder_group")
-    candidates = _apply_section_and_group(folders, section, group)
-    folded = current.casefold().strip()
-    if folded:
-        # Typed search is allowed to reach every currently loaded folder.
-        candidates = [folder for folder in folders if folded in folder.casefold()]
-    return [
-        app_commands.Choice(name=folder[:100], value=_folder_choice_value(folder))
-        for folder in candidates[:25]
-    ]
-
-
-async def sound_section_autocomplete(interaction: discord.Interaction, current: str):
-    start_sound_scan()
-    catalog = get_sound_catalog()
-    folder = _namespace_text(interaction, "folder")
-    entries = _entries_for_folder(catalog, folder)
-    alphabetical = sorted(entries, key=lambda entry: (entry.path.name.casefold(), entry.label.casefold()))
-    names = [entry.path.name for entry in alphabetical]
-    choices = _section_choices(names, "sounds")
-    folded = current.casefold().strip()
-    if folded:
-        choices = [choice for choice in choices if folded in choice.name.casefold() or folded in str(choice.value).casefold()]
-    return choices[:25]
-
-
-async def sound_group_autocomplete(interaction: discord.Interaction, current: str):
-    start_sound_scan()
-    catalog = get_sound_catalog()
-    folder = _namespace_text(interaction, "folder")
-    entries = _entries_for_folder(catalog, folder)
-    alphabetical = sorted(entries, key=lambda entry: (entry.path.name.casefold(), entry.label.casefold()))
-    sound_section = _namespace_text(interaction, "sound_section")
-    section_start, section_end = _parse_sound_range(sound_section, len(alphabetical))
-    section_entries = alphabetical[section_start:section_end]
-    names = [entry.path.name for entry in section_entries]
-    choices = _range_choices(names, "sounds")
-    folded = current.casefold().strip()
-    if folded:
-        choices = [choice for choice in choices if folded in choice.name.casefold() or folded in str(choice.value).casefold()]
-    return choices[:25]
-
-
-async def sound_name_autocomplete(interaction: discord.Interaction, current: str):
-    # Never wait for a full scan. The choices grow while the background thread
-    # indexes the library, and are always displayed smallest-file-first.
-    start_sound_scan()
-    catalog = get_sound_catalog()
-    folder = _namespace_text(interaction, "folder")
-    sound_section = _namespace_text(interaction, "sound_section")
-    sound_group = _namespace_text(interaction, "sound_group")
-    entries = _entries_for_folder(catalog, folder)
-
-    # Sections/groups are defined alphabetically. Within the selected group the
-    # actual choices are ordered from smallest file to largest file.
-    alphabetical = sorted(entries, key=lambda entry: (entry.path.name.casefold(), entry.label.casefold()))
-    entries = _apply_section_and_group(alphabetical, sound_section, sound_group)
-
-    folded = current.casefold().strip()
-    if folded:
-        # A typed search reaches every currently loaded item in the chosen
-        # folder, regardless of the browsing section/group.
-        base = _entries_for_folder(catalog, folder)
-        entries = [
-            entry for entry in base
-            if folded in f"{entry.label} {entry.path.name} {entry.path.stem}".casefold()
-        ]
-
-    entries = sorted(entries, key=_sound_sort_key)
-    results: list[app_commands.Choice[str]] = []
-    for entry in entries[:25]:
-        size = _human_sound_size(entry.size_bytes)
-        choice_name = f"{entry.path.name} · {size}"
-        if entry.folder not in {"(root)", "(script)"}:
-            choice_name = f"{entry.folder} » {choice_name}"
-        results.append(
-            app_commands.Choice(
-                name=choice_name[:100],
-                value=entry.label[:100],
-            )
-        )
-    return results
-
-
-
-# ---------------------------------------------------------------------------
-# Hierarchical sound navigator
-#
-# Discord autocomplete can return at most 25 choices at once.  Rather than
-# hiding everything after the first 25 results, /sound play exposes a chain of
-# optional folder slots.  Each slot either chooses the next real folder or an
-# alphabetical range.  Ranges can be narrowed repeatedly, so even very large
-# libraries remain reachable.  A special "Sounds in this folder" selector
-# switches the remaining folder slots to sound-range paging.
-# ---------------------------------------------------------------------------
 SOUND_NAV_FOLDER_SLOTS = 12
 _SOUND_FOLDER_TOKEN_PREFIX = "D:"
 _SOUND_FOLDER_RANGE_PREFIX = "R:"
@@ -7289,128 +7904,209 @@ async def _sound_folder_slot_autocomplete(
     return results[:25]
 
 
+async def _safe_sound_autocomplete(label: str, awaitable):
+    try:
+        return await awaitable
+    except Exception:
+        logger.exception("Sound autocomplete failed for %s", label)
+        return []
+
+
 async def sound_folder1_autocomplete(interaction: discord.Interaction, current: str):
-    return await _sound_folder_slot_autocomplete(interaction, current, 1)
+    return await _safe_sound_autocomplete("folder1", _sound_folder_slot_autocomplete(interaction, current, 1))
 
 
 async def sound_folder2_autocomplete(interaction: discord.Interaction, current: str):
-    return await _sound_folder_slot_autocomplete(interaction, current, 2)
+    return await _safe_sound_autocomplete("folder2", _sound_folder_slot_autocomplete(interaction, current, 2))
 
 
 async def sound_folder3_autocomplete(interaction: discord.Interaction, current: str):
-    return await _sound_folder_slot_autocomplete(interaction, current, 3)
+    return await _safe_sound_autocomplete("folder3", _sound_folder_slot_autocomplete(interaction, current, 3))
 
 
 async def sound_folder4_autocomplete(interaction: discord.Interaction, current: str):
-    return await _sound_folder_slot_autocomplete(interaction, current, 4)
+    return await _safe_sound_autocomplete("folder4", _sound_folder_slot_autocomplete(interaction, current, 4))
 
 
 async def sound_folder5_autocomplete(interaction: discord.Interaction, current: str):
-    return await _sound_folder_slot_autocomplete(interaction, current, 5)
+    return await _safe_sound_autocomplete("folder5", _sound_folder_slot_autocomplete(interaction, current, 5))
 
 
 async def sound_folder6_autocomplete(interaction: discord.Interaction, current: str):
-    return await _sound_folder_slot_autocomplete(interaction, current, 6)
+    return await _safe_sound_autocomplete("folder6", _sound_folder_slot_autocomplete(interaction, current, 6))
 
 
 async def sound_folder7_autocomplete(interaction: discord.Interaction, current: str):
-    return await _sound_folder_slot_autocomplete(interaction, current, 7)
+    return await _safe_sound_autocomplete("folder7", _sound_folder_slot_autocomplete(interaction, current, 7))
 
 
 async def sound_folder8_autocomplete(interaction: discord.Interaction, current: str):
-    return await _sound_folder_slot_autocomplete(interaction, current, 8)
+    return await _safe_sound_autocomplete("folder8", _sound_folder_slot_autocomplete(interaction, current, 8))
 
 
 async def sound_folder9_autocomplete(interaction: discord.Interaction, current: str):
-    return await _sound_folder_slot_autocomplete(interaction, current, 9)
+    return await _safe_sound_autocomplete("folder9", _sound_folder_slot_autocomplete(interaction, current, 9))
 
 
 async def sound_folder10_autocomplete(interaction: discord.Interaction, current: str):
-    return await _sound_folder_slot_autocomplete(interaction, current, 10)
+    return await _safe_sound_autocomplete("folder10", _sound_folder_slot_autocomplete(interaction, current, 10))
 
 
 async def sound_folder11_autocomplete(interaction: discord.Interaction, current: str):
-    return await _sound_folder_slot_autocomplete(interaction, current, 11)
+    return await _safe_sound_autocomplete("folder11", _sound_folder_slot_autocomplete(interaction, current, 11))
 
 
 async def sound_folder12_autocomplete(interaction: discord.Interaction, current: str):
-    return await _sound_folder_slot_autocomplete(interaction, current, 12)
+    return await _safe_sound_autocomplete("folder12", _sound_folder_slot_autocomplete(interaction, current, 12))
 
 
-async def sound_hierarchical_name_autocomplete(interaction: discord.Interaction, current: str):
+async def _sound_hierarchical_name_autocomplete_impl(interaction: discord.Interaction, current: str):
     # Choices are produced from whatever portion of the catalog has already
-    # loaded.  Typed filenames still search every currently indexed sound in
-    # the selected folder, and playback retains the existing on-demand fallback
-    # for files that the background scanner has not reached yet.
+    # loaded.  If the hierarchy is still changing, typed searches fall back to
+    # the whole live catalog so a sound can still be found immediately.
     start_sound_scan()
     catalog = get_sound_catalog()
     selections = _sound_nav_all_values(interaction)
     prefix, _, sound_mode, sound_scope, valid = _sound_nav_state(catalog, selections)
-    if not valid:
-        return []
-
-    entries = sorted(
-        _sound_nav_direct_entries(catalog, prefix),
-        key=lambda entry: (entry.path.name.casefold(), entry.label.casefold()),
-    )
     folded = current.casefold().strip()
 
+    if valid:
+        entries = sorted(
+            _sound_nav_direct_entries(catalog, prefix),
+            key=lambda entry: (entry.path.name.casefold(), entry.label.casefold()),
+        )
+    else:
+        entries = []
+
     if folded:
-        entries = [
+        scoped_matches = [
             entry for entry in entries
             if folded in f"{entry.path.name} {entry.path.stem} {entry.label}".casefold()
         ]
-    elif sound_mode and sound_scope is not None:
+
+        # If nothing matches in the selected folder, or no folder has been
+        # selected, search the entire partially-loaded catalog.  This preserves
+        # early playback while the background scan is still progressing.
+        if scoped_matches:
+            entries = scoped_matches
+        else:
+            entries = [
+                entry for entry in catalog
+                if folded in f"{entry.path.name} {entry.path.stem} {entry.label} {entry.folder}".casefold()
+            ]
+    elif valid and sound_mode and sound_scope is not None:
         start, end = sound_scope
         entries = entries[start:end]
+    elif not selections:
+        # Quick access before choosing any folder: expose the currently loaded
+        # smallest sounds.  The folder navigator remains available for the full
+        # library.
+        entries = list(catalog[:25])
     elif len(entries) > 25:
-        # All items remain browsable through the "Sounds in this folder" range
-        # selector.  Showing the first 25 here also keeps quick use convenient.
         entries = entries[:25]
 
-    # Preserve the previous requested ordering inside the selected alphabetical
-    # partition: smaller audio files appear before larger ones.
     entries = sorted(entries, key=_sound_sort_key)
     results: list[app_commands.Choice[str]] = []
-    for entry in entries[:25]:
+    seen_tokens: set[str] = set()
+    for entry in entries:
+        token = _sound_entry_token(entry)
+        if token in seen_tokens:
+            continue
+        seen_tokens.add(token)
+        display = entry.path.name
+        if not selections and entry.folder:
+            display = f"{entry.folder} / {display}"
         results.append(
             app_commands.Choice(
-                name=f"{entry.path.name} · {_human_sound_size(entry.size_bytes)}"[:100],
-                value=_sound_entry_token(entry),
+                name=f"{display} · {_human_sound_size(entry.size_bytes)}"[:100],
+                value=token,
             )
         )
+        if len(results) >= 25:
+            break
     return results
+
+
+
+
+async def sound_hierarchical_name_autocomplete(interaction: discord.Interaction, current: str):
+    return await _safe_sound_autocomplete(
+        "sound", _sound_hierarchical_name_autocomplete_impl(interaction, current)
+    )
 
 
 def _sound_selected_folder_and_entry(
     sound: str,
     folder_values: list[str],
 ) -> tuple[str, Optional[SoundEntry]]:
+    """Resolve a selected hierarchy path without making live scans fragile.
+
+    Autocomplete interactions can span several seconds while the background
+    scanner is still adding entries.  Numeric/range state can therefore become
+    stale between folder selections.  A final sound token uniquely identifies
+    an entry, so resolve it globally first and only use the folder path as a
+    navigation hint.
+    """
     catalog = get_sound_catalog()
+    value = sound.strip()
+
+    if value.startswith(_SOUND_ENTRY_TOKEN_PREFIX):
+        global_matches = [entry for entry in catalog if _sound_entry_token(entry) == value]
+        if len(global_matches) == 1:
+            entry = global_matches[0]
+            return entry.folder, entry
+
     prefix, _, _, _, valid = _sound_nav_state(catalog, folder_values)
     if not valid:
-        raise ValueError("The selected sound-folder path is no longer valid. Re-select the folder choices.")
+        # Do not make manually typed filenames unusable just because a folder
+        # range shifted while the background scan was running.
+        if not value.startswith(_SOUND_ENTRY_TOKEN_PREFIX):
+            return "", None
+        raise ValueError(
+            "That sound selection changed while the library was loading. "
+            "Re-open the sound autocomplete (or type the filename directly)."
+        )
 
     folder = "/".join(prefix)
-    value = sound.strip()
     if value.startswith(_SOUND_ENTRY_TOKEN_PREFIX):
         direct = _sound_nav_direct_entries(catalog, prefix)
         matches = [entry for entry in direct if _sound_entry_token(entry) == value]
         if len(matches) == 1:
             return folder, matches[0]
-        raise ValueError("That sound selection is no longer available. Re-open the autocomplete list.")
+        raise ValueError(
+            "That sound selection is no longer available. Re-open the autocomplete list."
+        )
     return folder, None
 
 @sound_group.command(name="join", description="Join your current voice channel.")
 async def sound_join(interaction: discord.Interaction):
     await routed_defer(interaction, ephemeral=True, thinking=True)
-    try:
-        voice = await get_or_connect_voice(interaction)
-    except Exception as exc:
-        logger.error("/sound join failed: %s: %s", type(exc).__name__, exc)
-        await routed_send(interaction, f"Could not join: {type(exc).__name__}: {exc}", ephemeral=True)
+    if interaction.guild_id is None:
+        await routed_send(interaction, "Sound commands only work in servers.", ephemeral=True)
         return
+    lock = get_voice_lock(interaction.guild_id)
+    async with lock:
+        try:
+            voice = await get_or_connect_voice(interaction)
+        except Exception as exc:
+            logger.error("/sound join failed: %s: %s", type(exc).__name__, exc)
+            await routed_send(interaction, f"Could not join: {type(exc).__name__}: {exc}", ephemeral=True)
+            return
     await routed_send(interaction, f"Connected to **{voice.channel.name}**.", ephemeral=True)
+
+
+async def sound_folder_autocomplete(interaction: discord.Interaction, current: str):
+    async def build():
+        start_sound_scan()
+        folded = current.casefold().strip()
+        folders = _folder_names(get_sound_catalog())
+        if folded:
+            folders = [folder for folder in folders if folded in folder.casefold()]
+        return [
+            app_commands.Choice(name=folder[:100], value=_folder_choice_value(folder))
+            for folder in folders[:25]
+        ]
+    return await _safe_sound_autocomplete("list-folder", build())
 
 
 @sound_group.command(name="list", description="List discovered sounds from smallest file to largest.")
@@ -7482,6 +8178,9 @@ async def sound_diagnose(interaction: discord.Interaction):
     lines.append(f"davey: {'OK' if DAVEY_AVAILABLE else 'MISSING'}")
     lines.append(f"Voice timeout: {VOICE_CONNECT_TIMEOUT}s")
     lines.append(f"Voice retries: {VOICE_CONNECT_RETRIES}")
+    lines.append(f"Opus transcode bitrate: {SOUND_OPUS_BITRATE_KBPS} kbps")
+    lines.append("Opus source mode: force libopus transcode (no stream-copy hint)")
+    lines.append(f"Sound catalog refresh interval: {SOUND_CATALOG_TTL:.0f}s")
 
     try:
         opus_loaded = bool(discord.opus.is_loaded())
@@ -7492,7 +8191,7 @@ async def sound_diagnose(interaction: discord.Interaction):
     )
 
     try:
-        ffmpeg = get_ffmpeg_executable()
+        ffmpeg = await asyncio.to_thread(get_ffmpeg_executable)
         lines.append(f"FFmpeg: OK ({ffmpeg})")
     except Exception as exc:
         lines.append(f"FFmpeg: ERROR ({exc})")
@@ -7501,6 +8200,12 @@ async def sound_diagnose(interaction: discord.Interaction):
     catalog = get_sound_catalog()
     scan_running, scan_complete, loaded_count = sound_scan_status()
     lines.append(f"Sound catalog entries currently loaded: {len(catalog)}")
+    lines.append(f"Sound catalog limit: {MAX_SOUND_CATALOG_FILES}")
+    lines.append(f"Shortcut limit: {MAX_SOUND_SHORTCUTS}")
+    lines.append(f"Scan depth limit: {MAX_SOUND_SCAN_DEPTH}")
+    with _SOUND_CATALOG_LOCK:
+        shortcut_cache_size = len(_SOUND_SHORTCUT_CACHE)
+    lines.append(f"Shortcut-resolution cache: {shortcut_cache_size}")
     lines.append(f"Sound scan: {'running' if scan_running else 'complete' if scan_complete else 'not started'}")
     lines.append("Catalog order: smallest file -> largest file")
     lines.append(f"mp3shortcuts: {'present' if SOUND_SHORTCUTS_DIRECTORY.is_dir() else 'not present'}")
@@ -7661,20 +8366,54 @@ async def sound_play(
             else:
                 # Preserve on-demand playback: a manually typed exact filename
                 # can be resolved while the background catalog is incomplete.
-                path = await asyncio.to_thread(resolve_sound_file, sound, selected_folder)
+                try:
+                    path = await asyncio.wait_for(
+                        asyncio.to_thread(resolve_sound_file, sound, selected_folder),
+                        timeout=15.0,
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise ValueError(
+                        "Sound lookup timed out while resolving the shortcut/library path. "
+                        "The target may be on an unavailable network drive."
+                    ) from exc
+
+            try:
+                usable_path = await asyncio.wait_for(
+                    asyncio.to_thread(_usable_sound_file, path),
+                    timeout=8.0,
+                )
+            except asyncio.TimeoutError as exc:
+                raise ValueError("The selected sound file could not be validated in time.") from exc
+            if usable_path is None:
+                raise ValueError("The selected sound file is missing, empty, too large, or has an unsupported extension.")
+            path = usable_path
+            try:
+                selected_size = await asyncio.wait_for(
+                    asyncio.to_thread(lambda: path.stat().st_size),
+                    timeout=5.0,
+                )
+            except (asyncio.TimeoutError, OSError):
+                selected_size = 0
 
             voice = await get_or_connect_voice(interaction)
-            ffmpeg = get_ffmpeg_executable()
+            ffmpeg = await asyncio.to_thread(get_ffmpeg_executable)
 
             # Capture FFmpeg diagnostics. A return code of 1 by itself does not say
             # whether the file was missing, corrupt, unsupported, or inaccessible.
             ffmpeg_log = tempfile.TemporaryFile(mode="w+b")
+            # Always transcode to a Discord-safe Opus bitrate.  IMPORTANT:
+            # do not pass codec="libopus" to discord.FFmpegOpusAudio here.
+            # discord.py treats codec values "opus"/"libopus"/"copy" as a
+            # signal that the INPUT is already Opus and switches FFmpeg to
+            # stream-copy mode.  MP3/M4A/FLAC inputs then fail with
+            # "Unsupported codec id in stream 0".  Leaving codec=None makes
+            # discord.py encode the input with libopus, which is what we want.
             source = discord.FFmpegOpusAudio(
                 str(path),
                 executable=ffmpeg,
-                bitrate=128,
+                bitrate=SOUND_OPUS_BITRATE_KBPS,
                 before_options="-nostdin",
-                options="-vn -sn -dn -loglevel warning",
+                options="-map 0:a:0 -vn -sn -dn -loglevel error",
                 stderr=ffmpeg_log,
             )
 
@@ -7693,9 +8432,9 @@ async def sound_play(
                 source = discord.FFmpegOpusAudio(
                     str(path),
                     executable=ffmpeg,
-                    bitrate=128,
-                    before_options="-nostdin",
-                    options="-vn -sn -dn -loglevel warning",
+                    bitrate=SOUND_OPUS_BITRATE_KBPS,
+                        before_options="-nostdin",
+                    options="-map 0:a:0 -vn -sn -dn -loglevel error",
                     stderr=ffmpeg_log,
                 )
 
@@ -7723,17 +8462,21 @@ async def sound_play(
                         f" | FFmpeg: {diagnostic}" if diagnostic else "",
                     )
 
-                if error:
+                if error or diagnostic:
                     async def report_playback_error():
                         try:
-                            message = f"Playback stopped with an audio error: {type(error).__name__}: {error}"
+                            message = (f"Playback stopped with an audio error: {type(error).__name__}: {error}"
+                                       if error else "FFmpeg reported an audio decoding/encoding error.")
                             if diagnostic:
                                 message += "\nFFmpeg: " + diagnostic[:1200]
-                            await routed_send(
-                                interaction,
-                                message,
-                                ephemeral=True,
-                            )
+                            if interaction.is_expired():
+                                logger.warning("Could not send playback error to expired interaction: %s", message)
+                            else:
+                                await routed_send(
+                                    interaction,
+                                    message,
+                                    force_private=True,
+                                )
                         except Exception:
                             logger.debug("Could not report asynchronous audio error", exc_info=True)
 
@@ -7769,7 +8512,7 @@ async def sound_play(
             await routed_send(
                 interaction,
                 detail,
-                ephemeral=True,
+                force_private=True,
             )
             return
 
@@ -7777,9 +8520,20 @@ async def sound_play(
     scan_note = f" Library scan continues in the background ({loaded} loaded)." if running else ""
     await routed_send(
         interaction,
-        f"Playing **{path.name}** ({_human_sound_size(path.stat().st_size)}) in **{voice.channel.name}**.{scan_note}",
+        f"Playing **{path.name}** ({_human_sound_size(selected_size) if selected_size else 'size unknown'}) in **{voice.channel.name}**.{scan_note}",
         ephemeral=True,
     )
+
+
+@sound_group.command(name="search",description="Search the currently loaded sound library by filename or path.")
+async def sound_search(interaction:discord.Interaction,query:str,limit:int=50):
+    start_sound_scan();q=query.strip().casefold()
+    if not q:await routed_send(interaction,"Enter part of a filename or folder path.",ephemeral=True);return
+    limit=max(1,min(int(limit),100));catalog=await asyncio.to_thread(get_sound_catalog);matches=[e for e in catalog if q in e.label.casefold() or q in str(e.path).casefold()];matches.sort(key=lambda e:(e.size_bytes,e.label.casefold()));matches=matches[:limit];running,_,loaded=sound_scan_status()
+    if not matches:await routed_send(interaction,f"No loaded sounds match `{query}`. {loaded} sounds are loaded"+(" and scanning is still running." if running else "."),ephemeral=True);return
+    lines=[f"{_human_sound_size(e.size_bytes):>10}  {e.label}" for e in matches]
+    if running:lines.append(f"\nLibrary is still scanning ({loaded} loaded).")
+    await send_text_result(interaction,"\n".join(lines),filename="sound_search.txt")
 
 
 @sound_group.command(name="pause", description="Pause the current sound.")
@@ -7822,15 +8576,22 @@ async def sound_stop(interaction: discord.Interaction):
 
 @sound_group.command(name="leave", description="Leave the current voice channel.")
 async def sound_leave(interaction: discord.Interaction):
-    voice = interaction.guild.voice_client if interaction.guild else None
-    if voice is None:
-        await routed_send(interaction, "The bot is not connected to voice.", ephemeral=True); return
-    try:
-        require_voice_control(interaction, voice)
-    except ValueError as exc:
-        await routed_send(interaction, str(exc), ephemeral=True); return
-    if voice.is_playing() or voice.is_paused(): voice.stop()
-    await voice.disconnect(force=True); await routed_send(interaction, "Disconnected.", ephemeral=True)
+    if interaction.guild_id is None:
+        await routed_send(interaction, "Sound commands only work in servers.", ephemeral=True)
+        return
+    lock = get_voice_lock(interaction.guild_id)
+    async with lock:
+        voice = interaction.guild.voice_client if interaction.guild else None
+        if voice is None:
+            await routed_send(interaction, "The bot is not connected to voice.", ephemeral=True); return
+        try:
+            require_voice_control(interaction, voice)
+        except ValueError as exc:
+            await routed_send(interaction, str(exc), ephemeral=True); return
+        if voice.is_playing() or voice.is_paused():
+            voice.stop()
+        await voice.disconnect(force=True)
+    await routed_send(interaction, "Disconnected.", ephemeral=True)
 
 
 bot.tree.add_command(sound_group)
@@ -9501,6 +10262,449 @@ async def c_grandpre(i:discord.Interaction,action:str="encrypt",text:str=DEFAULT
 
 
 # ============================================================
+# MEMBER SEARCH / FUZZY MATCHING
+# ============================================================
+
+MEMBER_SEARCH_MAX_MEMBERS = max(50, min(int(os.getenv("MEMBER_SEARCH_MAX_MEMBERS", "2500")), 10000))
+MEMBER_SEARCH_MAX_AVATAR_COMPARE = max(25, min(int(os.getenv("MEMBER_SEARCH_MAX_AVATAR_COMPARE", "250")), 1000))
+MEMBER_SEARCH_AVATAR_BYTES = 5 * 1024 * 1024
+MEMBER_SEARCH_AVATAR_CACHE_TTL = 15 * 60.0
+MEMBER_SEARCH_AVATAR_CACHE_MAX = 4096
+_MEMBER_AVATAR_SIGNATURE_CACHE: dict[str, tuple[float, tuple[int, int, tuple[int, int, int]]]] = {}
+_MEMBER_AVATAR_FETCH_SEMAPHORE = asyncio.Semaphore(10)
+
+member_tools = app_commands.Group(
+    name="member",
+    description="Search for possible member matches in a server.",
+    allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=True, private_channel=True),
+    allowed_installs=app_commands.AppInstallationType(guild=True, user=True),
+)
+
+
+def _normalise_member_search_text(value: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().strip().split())
+
+
+def _member_name_similarity(query: str, member: discord.User | discord.Member) -> tuple[float, str]:
+    query_norm = _normalise_member_search_text(query)
+    if not query_norm:
+        return 0.0, ""
+
+    values: list[tuple[str, str]] = [("username", member.name), ("display", member.display_name)]
+    global_name = getattr(member, "global_name", None)
+    if global_name:
+        values.append(("global", global_name))
+
+    best_score = 0.0
+    best_field = ""
+    for field, value in values:
+        candidate = _normalise_member_search_text(value)
+        if not candidate:
+            continue
+        ratio = difflib.SequenceMatcher(None, query_norm, candidate).ratio() * 100.0
+        if query_norm == candidate:
+            ratio = 100.0
+        elif candidate.startswith(query_norm) or query_norm.startswith(candidate):
+            ratio = max(ratio, 94.0)
+        elif query_norm in candidate or candidate in query_norm:
+            ratio = max(ratio, 88.0)
+        if ratio > best_score:
+            best_score = ratio
+            best_field = field
+    return min(best_score, 100.0), best_field
+
+
+def _avatar_signature_from_bytes(raw: bytes) -> tuple[int, int, tuple[int, int, int]]:
+    if not PIL_AVAILABLE:
+        raise ValueError("Pillow is required for profile-picture matching.")
+    if not raw or len(raw) > MEMBER_SEARCH_AVATAR_BYTES:
+        raise ValueError("Profile picture is empty or too large.")
+
+    with Image.open(io.BytesIO(raw)) as image:
+        image.load()
+        image = image.convert("RGB")
+        width, height = image.size
+        if width <= 0 or height <= 0:
+            raise ValueError("Invalid profile picture dimensions.")
+
+        # Centre-crop to a square so normal Discord avatar resizing does not
+        # materially change the signature.
+        side = min(width, height)
+        left = (width - side) // 2
+        top = (height - side) // 2
+        image = image.crop((left, top, left + side, top + side))
+        resampling = getattr(Image, "Resampling", Image)
+
+        gray9 = image.convert("L").resize((9, 8), resampling.LANCZOS)
+        pixels9 = list(gray9.getdata())
+        dhash = 0
+        bit = 0
+        for y in range(8):
+            row = y * 9
+            for x in range(8):
+                if pixels9[row + x] > pixels9[row + x + 1]:
+                    dhash |= 1 << bit
+                bit += 1
+
+        gray8 = image.convert("L").resize((8, 8), resampling.LANCZOS)
+        pixels8 = list(gray8.getdata())
+        average = sum(pixels8) / 64.0
+        ahash = 0
+        for index, value in enumerate(pixels8):
+            if value >= average:
+                ahash |= 1 << index
+
+        tiny = image.resize((4, 4), resampling.LANCZOS)
+        rgb = list(tiny.getdata())
+        mean_rgb = tuple(int(sum(pixel[channel] for pixel in rgb) / len(rgb)) for channel in range(3))
+        return dhash, ahash, mean_rgb
+
+
+def _avatar_similarity(
+    first: tuple[int, int, tuple[int, int, int]],
+    second: tuple[int, int, tuple[int, int, int]],
+) -> float:
+    d1, a1, rgb1 = first
+    d2, a2, rgb2 = second
+    dhash_score = 100.0 * (1.0 - ((d1 ^ d2).bit_count() / 64.0))
+    ahash_score = 100.0 * (1.0 - ((a1 ^ a2).bit_count() / 64.0))
+    max_colour_distance = math.sqrt(3.0 * (255.0 ** 2))
+    colour_distance = math.sqrt(sum((x - y) ** 2 for x, y in zip(rgb1, rgb2)))
+    colour_score = 100.0 * max(0.0, 1.0 - colour_distance / max_colour_distance)
+    return max(0.0, min(100.0, 0.45 * dhash_score + 0.35 * ahash_score + 0.20 * colour_score))
+
+
+def _prune_member_avatar_cache(now: float) -> None:
+    if len(_MEMBER_AVATAR_SIGNATURE_CACHE) <= MEMBER_SEARCH_AVATAR_CACHE_MAX:
+        return
+    expired = [key for key, (expiry, _) in _MEMBER_AVATAR_SIGNATURE_CACHE.items() if expiry <= now]
+    for key in expired:
+        _MEMBER_AVATAR_SIGNATURE_CACHE.pop(key, None)
+    if len(_MEMBER_AVATAR_SIGNATURE_CACHE) > MEMBER_SEARCH_AVATAR_CACHE_MAX:
+        oldest = sorted(_MEMBER_AVATAR_SIGNATURE_CACHE.items(), key=lambda item: item[1][0])
+        for key, _ in oldest[: len(_MEMBER_AVATAR_SIGNATURE_CACHE) - MEMBER_SEARCH_AVATAR_CACHE_MAX]:
+            _MEMBER_AVATAR_SIGNATURE_CACHE.pop(key, None)
+
+
+async def _member_avatar_signature(member: discord.User | discord.Member):
+    asset = member.display_avatar.replace(size=128, static_format="png")
+    cache_key = str(asset.url)
+    now = time.monotonic()
+    cached = _MEMBER_AVATAR_SIGNATURE_CACHE.get(cache_key)
+    if cached and cached[0] > now:
+        return cached[1]
+
+    async with _MEMBER_AVATAR_FETCH_SEMAPHORE:
+        cached = _MEMBER_AVATAR_SIGNATURE_CACHE.get(cache_key)
+        if cached and cached[0] > time.monotonic():
+            return cached[1]
+        try:
+            raw = await asyncio.wait_for(asset.read(), timeout=10.0)
+        except (discord.HTTPException, asyncio.TimeoutError, OSError):
+            return None
+        if len(raw) > MEMBER_SEARCH_AVATAR_BYTES:
+            return None
+        try:
+            signature = await asyncio.to_thread(_avatar_signature_from_bytes, raw)
+        except Exception:
+            return None
+        _MEMBER_AVATAR_SIGNATURE_CACHE[cache_key] = (
+            time.monotonic() + MEMBER_SEARCH_AVATAR_CACHE_TTL,
+            signature,
+        )
+        _prune_member_avatar_cache(time.monotonic())
+        return signature
+
+
+
+
+MEMBER_PORTABLE_MAX_CANDIDATES = 25
+
+
+def _parse_portable_candidate_ids(value: str) -> list[int]:
+    """Extract unique Discord user IDs from mentions or raw IDs."""
+    seen: set[int] = set()
+    result: list[int] = []
+    for raw in re.findall(r"(?<!\d)(\d{15,22})(?!\d)", value or ""):
+        try:
+            user_id = int(raw)
+        except ValueError:
+            continue
+        if user_id in seen:
+            continue
+        seen.add(user_id)
+        result.append(user_id)
+        if len(result) >= MEMBER_PORTABLE_MAX_CANDIDATES:
+            break
+    return result
+
+
+async def _fetch_portable_candidates(candidate_text: str) -> list[discord.User]:
+    ids = _parse_portable_candidate_ids(candidate_text)
+    if not ids:
+        return []
+
+    semaphore = asyncio.Semaphore(8)
+
+    async def fetch_one(user_id: int):
+        cached = bot.get_user(user_id)
+        if cached is not None:
+            return cached
+        async with semaphore:
+            try:
+                return await asyncio.wait_for(bot.fetch_user(user_id), timeout=10.0)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException, asyncio.TimeoutError):
+                return None
+
+    fetched = await asyncio.gather(*(fetch_one(user_id) for user_id in ids))
+    return [user for user in fetched if user is not None]
+
+
+async def _resolve_member_search_guild(interaction: discord.Interaction, server: str) -> discord.Guild:
+    server = server.strip()
+    if not server:
+        if interaction.guild is None:
+            raise ValueError("In DMs, provide the server ID or exact server name.")
+        guild = interaction.guild
+    else:
+        guild = None
+        if server.isdigit():
+            guild = bot.get_guild(int(server))
+        if guild is None:
+            matches = [g for g in bot.guilds if g.name.casefold() == server.casefold()]
+            if len(matches) == 1:
+                guild = matches[0]
+            elif len(matches) > 1:
+                raise ValueError("More than one server has that name; use the server ID.")
+        if guild is None:
+            raise ValueError("CALAMITY is not installed in that server, or the server was not found.")
+
+    if is_bot_developer(interaction.user.id):
+        return guild
+
+    if interaction.guild_id == guild.id:
+        return guild
+
+    member = guild.get_member(interaction.user.id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(interaction.user.id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            member = None
+    if member is None:
+        raise ValueError("You can only search servers that you are a member of.")
+    return guild
+
+
+async def _enumerate_member_search_members(guild: discord.Guild) -> tuple[list[discord.Member], str]:
+    cached = [member for member in guild.members]
+    expected = guild.member_count or 0
+
+    if bot.intents.members:
+        try:
+            fetched = [member async for member in guild.fetch_members(limit=MEMBER_SEARCH_MAX_MEMBERS)]
+            if fetched:
+                complete = not expected or len(fetched) >= expected
+                coverage = "complete member list" if complete else f"first {len(fetched):,} members (scan cap)"
+                return fetched, coverage
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            logger.warning("Full member search failed for guild %s: %s", guild.id, exc)
+
+    if not cached:
+        raise ValueError(
+            "No members are available to search. For reliable full-server searches, enable Server Members Intent "
+            "in the Discord Developer Portal and set ENABLE_MEMBERS_INTENT=1 in .env."
+        )
+
+    if expected and len(cached) < expected:
+        return cached[:MEMBER_SEARCH_MAX_MEMBERS], f"cached subset ({len(cached):,} of about {expected:,} members)"
+    return cached[:MEMBER_SEARCH_MAX_MEMBERS], "cached member list"
+
+
+async def member_server_autocomplete(interaction: discord.Interaction, current: str):
+    current_norm = current.casefold().strip()
+    choices: list[app_commands.Choice[str]] = []
+    for guild in bot.guilds:
+        if not is_bot_developer(interaction.user.id):
+            if interaction.guild_id != guild.id and guild.get_member(interaction.user.id) is None:
+                continue
+        label = f"{guild.name} ({guild.id})"
+        if current_norm and current_norm not in label.casefold():
+            continue
+        choices.append(app_commands.Choice(name=label[:100], value=str(guild.id)))
+        if len(choices) >= 25:
+            break
+    return choices
+
+
+@member_tools.command(name="search", description="Find possible member matches by name, optionally aided by avatar similarity.")
+@app_commands.autocomplete(server=member_server_autocomplete)
+async def member_search(
+    interaction: discord.Interaction,
+    server: str = "",
+    name: str = "",
+    profile_picture: Optional[discord.Attachment] = None,
+    candidates: str = "",
+    limit: app_commands.Range[int, 1, 10] = 5,
+    minimum_similarity: app_commands.Range[int, 0, 100] = 40,
+    include_bots: bool = False,
+):
+    if not name.strip():
+        await routed_send(
+            interaction,
+            "Provide a username or display name. A profile picture can be added as a secondary ranking signal, but it cannot be used by itself to identify an account.",
+            force_private=True,
+        )
+        return
+
+    reference_signature = None
+    if profile_picture is not None:
+        if not PIL_AVAILABLE:
+            await routed_send(interaction, "Profile-picture matching requires Pillow.", force_private=True)
+            return
+        if profile_picture.size > MEMBER_SEARCH_AVATAR_BYTES:
+            await routed_send(interaction, "Profile-picture attachment is too large (maximum 5 MB).", force_private=True)
+            return
+        content_type = (profile_picture.content_type or "").lower()
+        if content_type and not content_type.startswith("image/"):
+            await routed_send(interaction, "The profile-picture attachment must be an image.", force_private=True)
+            return
+        try:
+            raw = await profile_picture.read()
+            reference_signature = await asyncio.to_thread(_avatar_signature_from_bytes, raw)
+        except Exception as exc:
+            await routed_send(interaction, f"Could not read that profile picture: {exc}", force_private=True)
+            return
+
+    await routed_defer(interaction, thinking=True)
+
+    # User-installed commands can be invoked in guilds where CALAMITY is not a
+    # guild member. Discord still delivers the interaction, but it does not give
+    # the bot token access to enumerate that guild's member list. In that case,
+    # use a portable candidate list supplied as mentions/IDs.
+    current_guild_id = interaction.guild_id
+    installed_guild = bot.get_guild(current_guild_id) if current_guild_id is not None else None
+    portable_mode = current_guild_id is not None and installed_guild is None
+
+    if portable_mode:
+        if server.strip() and server.strip() not in {str(current_guild_id)}:
+            await routed_send(
+                interaction,
+                "In a server where CALAMITY is only user-installed, the search is limited to the current server. Leave `server` empty.",
+                force_private=True,
+            )
+            return
+        members: list[discord.User | discord.Member] = await _fetch_portable_candidates(candidates)
+        if not members:
+            await routed_send(
+                interaction,
+                (
+                    "This command is available here through your **User Install**, but CALAMITY is not installed in this server, so Discord does not expose the full member list to the bot.\n\n"
+                    "Use the `candidates` option with up to 25 member mentions or user IDs, for example:\n"
+                    "`/member search name:massi candidates:@user1 @user2 @user3`\n\n"
+                    "If CALAMITY is installed to the server, the same command automatically searches the server member list instead."
+                ),
+                force_private=True,
+            )
+            return
+        coverage = f"portable User-Install mode ({len(members):,} supplied candidate(s))"
+        guild_name = f"this server ({current_guild_id})"
+    else:
+        try:
+            guild = await _resolve_member_search_guild(interaction, server)
+        except ValueError as exc:
+            await routed_send(interaction, str(exc), force_private=True)
+            return
+        try:
+            guild_members, coverage = await _enumerate_member_search_members(guild)
+        except ValueError as exc:
+            await routed_send(interaction, str(exc), force_private=True)
+            return
+        members = list(guild_members)
+        guild_name = guild.name
+
+    if not include_bots:
+        members = [member for member in members if not member.bot]
+
+    query = name.strip()
+    name_scores: dict[int, tuple[float, str]] = {}
+    for member in members:
+        name_scores[member.id] = _member_name_similarity(query, member)
+
+    avatar_scores: dict[int, float] = {}
+    avatar_scan_note = ""
+    if reference_signature is not None:
+        avatar_candidates = [
+            member for member in sorted(
+                members,
+                key=lambda member: name_scores.get(member.id, (0.0, ""))[0],
+                reverse=True,
+            )
+            if name_scores.get(member.id, (0.0, ""))[0] >= 20.0
+        ]
+
+        if len(avatar_candidates) > MEMBER_SEARCH_MAX_AVATAR_COMPARE:
+            avatar_candidates = avatar_candidates[:MEMBER_SEARCH_MAX_AVATAR_COMPARE]
+            avatar_scan_note = f" Avatar comparison capped at {MEMBER_SEARCH_MAX_AVATAR_COMPARE:,} members."
+
+        async def compare_avatar(member: discord.User | discord.Member):
+            signature = await _member_avatar_signature(member)
+            if signature is None:
+                return member.id, None
+            return member.id, _avatar_similarity(reference_signature, signature)
+
+        comparisons = await asyncio.gather(*(compare_avatar(member) for member in avatar_candidates))
+        avatar_scores = {member_id: score for member_id, score in comparisons if score is not None}
+
+    results = []
+    for member in members:
+        name_score, name_field = name_scores.get(member.id, (0.0, ""))
+        avatar_score = avatar_scores.get(member.id)
+        if reference_signature is not None and avatar_score is not None:
+            overall = 0.70 * name_score + 0.30 * avatar_score
+        else:
+            overall = name_score
+        if overall >= minimum_similarity:
+            results.append((overall, name_score, avatar_score, name_field, member))
+
+    results.sort(key=lambda item: (-item[0], item[4].id))
+    shown = results[:limit]
+
+    if not shown:
+        await routed_send(
+            interaction,
+            f"No candidates in **{guild_name}** reached {minimum_similarity}% similarity.\nCoverage: {coverage}.{avatar_scan_note}",
+        )
+        return
+
+    embeds: list[discord.Embed] = []
+    for rank, (overall, name_score, avatar_score, name_field, member) in enumerate(shown, 1):
+        username = f"@{member.name}"
+        display = member.display_name
+        embed = discord.Embed(title=f"#{rank} — {display}", description=username)
+        embed.add_field(name="Overall similarity", value=f"**{overall:.1f}%**", inline=True)
+        field_label = f" ({name_field})" if name_field else ""
+        embed.add_field(name=f"Name similarity{field_label}", value=f"{name_score:.1f}%", inline=True)
+        if reference_signature is not None:
+            avatar_text = f"{avatar_score:.1f}%" if avatar_score is not None else "not compared"
+            embed.add_field(name="Avatar-image similarity", value=avatar_text, inline=True)
+        embed.add_field(name="User ID", value=str(member.id), inline=False)
+        embed.set_thumbnail(url=member.display_avatar.url)
+        embeds.append(embed)
+
+    summary = (
+        f"Found **{len(results):,} candidate(s)** in **{guild_name}** at or above "
+        f"{minimum_similarity}% similarity; showing the top {len(shown)}.\n"
+        f"Coverage: {coverage}.{avatar_scan_note}\n"
+        "Avatar-image similarity is only a secondary visual comparison between Discord avatar images; it is not face recognition and is not used to identify an account by itself."
+    )
+    await routed_send(interaction, summary, embeds=embeds)
+
+
+bot.tree.add_command(member_tools)
+
+
+# ============================================================
 # SERVER / MODERATION UTILITIES
 # ============================================================
 
@@ -9724,6 +10928,1655 @@ bot.tree.add_command(app_commands.ContextMenu(name="Quote message",callback=cont
 
 
 # ============================================================
+# MULTIPLAYER CHAT GAMES
+# ============================================================
+
+# Games intentionally use public interaction responses, not the user's general
+# response mode: everyone in the conversation needs to see the same game state.
+# Private moves (rock/paper/scissors) and validation errors remain ephemeral.
+GAME_IDLE_SECONDS = 20 * 60
+GAME_FINISHED_SECONDS = 5 * 60
+GAME_MAX_SESSIONS = 512
+_GAME_REVISIONS = itertools.count(1)
+GAME_RULES = {
+    "tic_tac_toe": ("Tic-tac-toe", 2, "Take turns choosing a free square 1-9. Three in a row wins."),
+    "connect_four": ("Connect Four", 2, "Drop a piece into column 1-7. Four in a row wins."),
+    "rock_paper_scissors": ("Rock, Paper, Scissors", 2, "Submit rock, paper or scissors privately. First to two wins (maximum nine rounds)."),
+    "trivia": ("Trivia", 8, "Race to answer each multiple-choice question. One answer per player per round."),
+    "math_race": ("Math race", 8, "First correct integer wins the round. One answer per player per round."),
+    "word_scramble": ("Word scramble", 8, "Unscramble the letters. One answer per player per round."),
+    "hangman": ("Hangman", 8, "Cooperate in turns to guess a letter or the whole word before six mistakes."),
+    "guess_number": ("Guess the number", 8, "Take turns guessing a secret number from 1 to 100. Follow the higher/lower hints."),
+}
+GAME_RULES.update({
+    "gomoku": ("Gomoku", 2, "Place X or O on a 9x9 grid (e.g. E5). Five or more in a row wins."),
+    "reversi": ("Reversi", 2, "Place a disc on the 8x8 board (e.g. D3) to flip opposing discs. Most discs wins."),
+    "nim": ("Nim", 2, "Remove stones from one of three heaps: e.g. 2 3 means take 3 from heap 2. Last stone wins."),
+    "take_21": ("Take 21", 8, "Add 1, 2 or 3 to the running total. Whoever reaches 21 wins."),
+    "memory": ("Memory pairs", 8, "Choose two cards from 1–16, e.g. 3 12. Match pairs to earn points; a match gives another turn."),
+    "dice_race": ("Dice race", 8, "Use roll to add a random d6 to your score. First to 30 or more wins. No wagers."),
+    "mastermind": ("Mastermind", 8, "Cooperate to guess a four-digit code using digits 1–6 (repeats allowed), in 12 guesses. Feedback counts exact and misplaced digits."),
+    "binary_race": ("Binary race", 8, "Convert a displayed binary number to decimal before the other players."),
+    "caesar_race": ("Caesar challenge", 8, "Decode an English word using the displayed Caesar shift."),
+    "capitals": ("Capital cities", 8, "Choose the correct capital from four options."),
+    "sequence": ("Number sequences", 8, "Find the next integer in an arithmetic or geometric sequence."),
+    "riddles": ("Riddle race", 8, "Solve a riddle by selecting one of four answers."),
+})
+GAME_RULES.update({
+    "checkers": ("Checkers", 2, "English draughts: move A6 B5; captures are mandatory. Enter an entire jump chain, e.g. A6 C4 E2. Men move/capture forward; kings both ways."),
+    "battleship": ("Battleship", 2, "Random fleets of lengths 3, 2, 2 on 6x6 boards. Fire at a square such as B4. First to sink all opposing ships wins. /game fleet shows your own fleet privately."),
+    "hex": ("Hex", 2, "Place pieces on a 7x7 grid, e.g. D4. X connects top to bottom; O connects left to right. Adjacent hexagons share six possible directions."),
+    "dots_boxes": ("Dots and Boxes", 2, "Connect adjacent dots on a 4x4 grid (e.g. A1 B1). Closing a box earns a point and another turn. Most of the nine boxes wins."),
+    "pig": ("Pig dice", 8, "Roll or hold. Rolls 2–6 add to your unbanked points; rolling 1 loses those points and ends the turn. Hold to bank. First to 50 banked points wins. No wagers."),
+    "fizzbuzz": ("FizzBuzz", 8, "Answer in turn for numbers 1–30: fizz for multiples of 3, buzz for multiples of 5, fizzbuzz for both, otherwise the number. Correct answers score one point."),
+    "hex_race": ("Hexadecimal race", 8, "Convert a hexadecimal number to decimal before the other players."),
+    "roman_race": ("Roman numeral race", 8, "Convert a Roman numeral to decimal before the other players."),
+    "morse_race": ("Morse code race", 8, "Decode a Morse-code English word; spaces separate letters. First correct answer wins the round."),
+    "science_quiz": ("Science quiz", 8, "Answer multiple-choice physics, chemistry and biology questions."),
+    "geography_quiz": ("Geography quiz", 8, "Answer multiple-choice questions about geography."),
+    "logic_quiz": ("Logic quiz", 8, "Solve multiple-choice logic and computing questions."),
+})
+# Cryptography activities use generated, self-contained educational puzzles.
+# No real passwords, intercepted messages or external data are used.
+GAME_CRYPTO_WORD_TYPES = {
+    "atbash_race", "affine_race", "vigenere_race", "beaufort_race",
+    "autokey_race", "gronsfeld_race", "rail_fence_race", "columnar_race",
+    "hill_race", "polybius_race", "bacon_race", "adfgx_race",
+    "enigma_race", "bifid_race",
+}
+GAME_CRYPTO_MATH_TYPES = {"rsa_race", "dh_race"}
+GAME_CRYPTO_QUIZ_TYPES = {"hash_race", "crypto_quiz"}
+GAME_CRYPTO_TYPES = GAME_CRYPTO_WORD_TYPES | GAME_CRYPTO_MATH_TYPES | GAME_CRYPTO_QUIZ_TYPES | {"caesar_race"}
+GAME_RULES.update({
+    "atbash_race": ("Atbash challenge", 8, "Decode a word using the reversed alphabet A↔Z, B↔Y, and so on."),
+    "affine_race": ("Affine challenge", 8, "Decrypt an English word using the displayed invertible Affine key (a, b). A=0."),
+    "vigenere_race": ("Vigenère challenge", 8, "Decrypt a word with the displayed repeating Vigenère keyword."),
+    "beaufort_race": ("Beaufort challenge", 8, "Decrypt a word using the reciprocal Beaufort cipher C=K−P mod 26 and the displayed keyword."),
+    "autokey_race": ("Autokey challenge", 8, "Decrypt a word with a primer followed by the recovered plaintext, using Vigenère shifts."),
+    "gronsfeld_race": ("Gronsfeld challenge", 8, "Decrypt a word using the repeating numeric shift key."),
+    "rail_fence_race": ("Rail Fence challenge", 8, "Undo a zigzag transposition using the displayed number of rails."),
+    "columnar_race": ("Columnar transposition challenge", 8, "Recover a word from an unpadded row-wise grid read in alphabetical key-column order."),
+    "hill_race": ("Hill cipher challenge", 8, "Decrypt pairs of letters with the displayed 2×2 matrix modulo 26. A=0; no padding."),
+    "polybius_race": ("Polybius square challenge", 8, "Decode row/column coordinates in a displayed 5×5 square; I/J share a cell."),
+    "bacon_race": ("Bacon cipher challenge", 8, "Decode five-character A/B groups using the 26-letter variant: AAAAA=A, AAAAB=B."),
+    "adfgx_race": ("ADFGX challenge", 8, "Undo columnar transposition, then decode ADFGX coordinates in the supplied keyed square."),
+    "enigma_race": ("Enigma M3 challenge", 8, "Decode a message with the provided rotor order, reflector, rings, starting positions and plugboard."),
+    "bifid_race": ("Bifid challenge", 8, "Decrypt a word using a displayed keyed Polybius square and fractionation period."),
+    "rsa_race": ("RSA arithmetic challenge", 8, "Calculate textbook RSA ciphertext m^e mod n for small toy integers. Not secure RSA padding."),
+    "dh_race": ("Diffie-Hellman challenge", 8, "Calculate a toy shared secret B^a mod p using the provided public value and private exponent."),
+    "hash_race": ("SHA-256 matching challenge", 8, "Match a SHA-256 digest to one of four generated sample words. Hashes are not reversible encryption."),
+    "crypto_quiz": ("Cryptography quiz", 8, "Answer questions about historical ciphers, modern cryptography, hashes and signatures."),
+})
+GAME_QUIZ_TYPES = {"trivia", "capitals", "riddles", "science_quiz", "geography_quiz", "logic_quiz"} | GAME_CRYPTO_QUIZ_TYPES
+GAME_INTEGER_TYPES = {"math_race", "binary_race", "sequence", "hex_race", "roman_race"} | GAME_CRYPTO_MATH_TYPES
+GAME_RACE_TYPES = GAME_QUIZ_TYPES | GAME_INTEGER_TYPES | GAME_CRYPTO_WORD_TYPES | {"word_scramble", "caesar_race", "morse_race"}
+GAME_COOPERATIVE_TYPES = {"hangman", "mastermind"}
+GAME_CAPITALS = (
+    ("Japan", "Tokyo"), ("Italy", "Rome"), ("Canada", "Ottawa"),
+    ("France", "Paris"), ("Germany", "Berlin"), ("Poland", "Warsaw"),
+    ("Spain", "Madrid"), ("Portugal", "Lisbon"), ("Austria", "Vienna"),
+    ("Greece", "Athens"), ("Norway", "Oslo"), ("Finland", "Helsinki"),
+    ("Sweden", "Stockholm"), ("Denmark", "Copenhagen"), ("Ireland", "Dublin"),
+    ("Iceland", "Reykjavik"), ("Australia", "Canberra"), ("New Zealand", "Wellington"),
+    ("Egypt", "Cairo"), ("Kenya", "Nairobi"), ("Brazil", "Brasilia"),
+    ("Argentina", "Buenos Aires"), ("Peru", "Lima"), ("Chile", "Santiago"),
+    ("Thailand", "Bangkok"), ("South Korea", "Seoul"), ("Vietnam", "Hanoi"),
+    ("India", "New Delhi"), ("Nepal", "Kathmandu"), ("Mongolia", "Ulaanbaatar"),
+    ("Czechia", "Prague"), ("Hungary", "Budapest"), ("Belgium", "Brussels"),
+    ("Romania", "Bucharest"), ("Croatia", "Zagreb"), ("Slovenia", "Ljubljana"),
+)
+GAME_RIDDLES = (
+    ("What has keys but cannot open a lock?", ("Piano", "Hammer", "Spoon", "Candle"), 0),
+    ("What gets wetter as it dries you?", ("Towel", "Book", "Fire", "Clock"), 0),
+    ("What has a face and hands but no arms?", ("Clock", "Tree", "Chair", "Bottle"), 0),
+    ("What has teeth but cannot bite?", ("Comb", "Pillow", "Glass", "Coin"), 0),
+    ("What has a neck but no head?", ("Bottle", "Pencil", "Cloud", "Ring"), 0),
+    ("What can travel around the world while staying in a corner of an envelope?", ("Stamp", "Car", "Boat", "Compass"), 0),
+    ("What has one eye but cannot see?", ("Needle", "Mirror", "Window", "Bell"), 0),
+    ("What goes up but never comes down?", ("Age", "Rain", "Snow", "Ball"), 0),
+    ("What can be broken without being touched?", ("Promise", "Stone", "Glass", "Pencil"), 0),
+    ("What has many pages but no voice?", ("Book", "Drum", "Flute", "Radio"), 0),
+    ("What has a head and a tail but no body?", ("Coin", "Horse", "Snake", "Fish"), 0),
+    ("What has cities but no buildings, rivers but no water?", ("Map", "Forest", "Ocean", "Town"), 0),
+    ("What can fill a room without taking up space?", ("Light", "Sand", "Water", "Wood"), 0),
+    ("What is full of holes but still holds water?", ("Sponge", "Paper", "Stone", "Glass"), 0),
+    ("What runs but never walks, with a bed but never sleeps?", ("River", "Train", "Horse", "Fan"), 0),
+)
+GAME_WORDS = tuple("""
+anchor apple autumn bicycle blanket blossom bridge butterfly cabinet candle canyon
+castle cherry circle cloud compass copper crystal dolphin dragon eagle elephant
+engine feather firefly flower forest fountain galaxy garden glacier guitar harbor
+horizon island jasmine jungle keyboard lantern lavender lemon lighthouse maple
+meadow melody meteor mirror mountain mushroom necklace notebook ocean orange
+orchid otter pancake parrot pebble penguin piano planet pumpkin quartz rainbow
+rabbit raspberry river rocket sapphire satellite shadow silver snowflake sparrow
+spider spring starfish strawberry sunflower thunder tiger telescope turtle valley
+velvet violet volcano waterfall whale willow window winter woodland zebra zephyr
+""".split())
+# Stable questions rather than live news or ambiguous subjective questions.
+GAME_TRIVIA = (
+    ("Which planet is closest to the Sun?", ("Earth", "Venus", "Mercury", "Mars"), 2),
+    ("What is the chemical symbol for gold?", ("Ag", "Au", "Gd", "Go"), 1),
+    ("Which country contains Kyoto?", ("China", "Japan", "South Korea", "Vietnam"), 1),
+    ("How many sides does a hexagon have?", ("Five", "Six", "Seven", "Eight"), 1),
+    ("What is the largest ocean by area?", ("Atlantic", "Indian", "Arctic", "Pacific"), 3),
+    ("Which gas has the chemical formula O2?", ("Oxygen", "Hydrogen", "Nitrogen", "Helium"), 0),
+    ("Which instrument has keys, pedals and strings?", ("Flute", "Trumpet", "Acoustic piano", "Snare drum"), 2),
+    ("What is the capital of Canada?", ("Toronto", "Vancouver", "Ottawa", "Montreal"), 2),
+    ("Which number is prime?", ("21", "27", "29", "33"), 2),
+    ("Which continent contains the Sahara?", ("Asia", "Africa", "Europe", "Australia"), 1),
+    ("Which language uses the keyword 'def' to define a function?", ("Java", "HTML", "Python", "SQL"), 2),
+    ("How many bits are in one byte?", ("Four", "Eight", "Sixteen", "Thirty-two"), 1),
+    ("What is the freezing point of pure water in Celsius at standard pressure?", ("0", "32", "100", "-10"), 0),
+    ("Which organ pumps blood?", ("Lungs", "Liver", "Heart", "Kidney"), 2),
+    ("Which planet is known for its prominent rings?", ("Mars", "Saturn", "Venus", "Mercury"), 1),
+    ("What is the capital of Italy?", ("Milan", "Rome", "Turin", "Florence"), 1),
+    ("What does a seismograph measure?", ("Wind speed", "Seismic motion", "Humidity", "Light intensity"), 1),
+    ("Which chess piece moves in an L shape?", ("Rook", "Bishop", "Knight", "King"), 2),
+    ("Which element has atomic number 1?", ("Helium", "Hydrogen", "Carbon", "Oxygen"), 1),
+    ("Which shape has no straight sides?", ("Circle", "Triangle", "Square", "Pentagon"), 0),
+    ("What is the SI unit of electric current?", ("Volt", "Watt", "Ohm", "Ampere"), 3),
+    ("Which animal is a mammal?", ("Shark", "Octopus", "Dolphin", "Trout"), 2),
+    ("Which mountain is highest above sea level?", ("K2", "Everest", "Denali", "Kilimanjaro"), 1),
+    ("What is the decimal value of binary 1010?", ("8", "10", "12", "14"), 1),
+    ("Which country contains the city of Lisbon?", ("Spain", "Portugal", "Greece", "France"), 1),
+    ("Which part of a plant typically absorbs water from soil?", ("Flowers", "Roots", "Fruit", "Leaves"), 1),
+    ("How many degrees are in a right angle?", ("45", "90", "180", "360"), 1),
+    ("Which metal is liquid at typical room temperature?", ("Iron", "Aluminium", "Mercury", "Copper"), 2),
+    ("Which is Earth's natural satellite?", ("Moon", "Sun", "Mars", "Venus"), 0),
+    ("Which ocean lies between Africa and Australia?", ("Arctic", "Atlantic", "Indian", "Pacific"), 2),
+)
+
+
+GAME_MORSE = dict(zip("abcdefghijklmnopqrstuvwxyz", ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. -- -. --- .--. --.- .-. ... - ..- ...- .-- -..- -.-- --..".split()))
+# Correct option is first; the existing quiz engine shuffles all four options.
+GAME_EXTRA_QUIZZES = {
+    "science_quiz": (
+        ("Which particle carries a negative electric charge?", ("Electron", "Proton", "Neutron", "Photon"), 0),
+        ("What is the chemical symbol of potassium?", ("K", "P", "Po", "Pt"), 0),
+        ("Which organelle produces most ATP during aerobic respiration in typical eukaryotic cells?", ("Mitochondrion", "Ribosome", "Nucleolus", "Golgi apparatus"), 0),
+        ("What is the SI unit of force?", ("Newton", "Joule", "Watt", "Pascal"), 0),
+        ("What is the molecular formula of methane?", ("CH4", "CO2", "NH3", "H2O"), 0),
+        ("Which blood cells primarily transport oxygen?", ("Red blood cells", "Platelets", "Neutrophils", "Lymphocytes"), 0),
+        ("Which process turns a liquid into a gas at its surface?", ("Evaporation", "Freezing", "Condensation", "Deposition"), 0),
+        ("Which element has atomic number 6?", ("Carbon", "Oxygen", "Nitrogen", "Boron"), 0),
+        ("What is the SI unit of frequency?", ("Hertz", "Tesla", "Weber", "Ohm"), 0),
+        ("What type of wave is sound in air?", ("Longitudinal", "Transverse electromagnetic", "Standing only", "Gravitational"), 0),
+        ("Which molecule stores hereditary information in most living organisms?", ("DNA", "Starch", "Glucose", "Cholesterol"), 0),
+        ("Which element has the symbol Fe?", ("Iron", "Fluorine", "Francium", "Fermium"), 0),
+    ),
+    "geography_quiz": (
+        ("Which country contains the city of Osaka?", ("Japan", "China", "Thailand", "South Korea"), 0),
+        ("Which continent contains the Atacama Desert?", ("South America", "Asia", "Africa", "Australia"), 0),
+        ("Which river flows through Budapest?", ("Danube", "Rhine", "Thames", "Seine"), 0),
+        ("Which country contains Mount Kilimanjaro?", ("Tanzania", "Kenya", "Ethiopia", "Uganda"), 0),
+        ("Which sea lies between Italy and the Balkan Peninsula?", ("Adriatic", "Baltic", "Red Sea", "North Sea"), 0),
+        ("Which country contains the city of Porto?", ("Portugal", "Spain", "Brazil", "Italy"), 0),
+        ("Which island is part of Greece?", ("Crete", "Sicily", "Corsica", "Majorca"), 0),
+        ("Which country contains the city of Cusco?", ("Peru", "Chile", "Mexico", "Ecuador"), 0),
+        ("Which country lies immediately east of Portugal?", ("Spain", "France", "Italy", "Morocco"), 0),
+        ("Which continent contains the Gobi Desert?", ("Asia", "Europe", "Africa", "South America"), 0),
+        ("Which country contains the city of Krakow?", ("Poland", "Germany", "Austria", "Hungary"), 0),
+        ("Which river flows through Paris?", ("Seine", "Rhine", "Danube", "Thames"), 0),
+    ),
+    "logic_quiz": (
+        ("If all squares are rectangles, which statement must be true?", ("Every square is a rectangle", "Every rectangle is a square", "No square is a rectangle", "All rectangles have equal sides"), 0),
+        ("What is true XOR true?", ("False", "True", "Both", "Undefined"), 0),
+        ("How many possible values can a 4-bit unsigned integer represent?", ("16", "4", "8", "15"), 0),
+        ("Which value follows 2, 4, 8, 16 if the pattern is doubling?", ("32", "24", "30", "64"), 0),
+        ("If A is true and B is false, what is A AND B?", ("False", "True", "A only", "Undefined"), 0),
+        ("How many different orderings are possible for three distinct objects?", ("6", "3", "8", "9"), 0),
+        ("Which data structure normally uses first-in, first-out?", ("Queue", "Stack", "Set", "Tree"), 0),
+        ("What is 17 modulo 5?", ("2", "3", "4", "5"), 0),
+        ("If no mammals are reptiles, can a mammal be a reptile under this premise?", ("No", "Yes", "Always", "Only sometimes"), 0),
+        ("Which is the negation of 'all lights are on'?", ("At least one light is off", "All lights are off", "At least one light is on", "No lights exist"), 0),
+        ("How many edges does a triangle have?", ("3", "2", "4", "6"), 0),
+        ("A fair coin is flipped twice. How many equally likely ordered outcomes exist?", ("4", "2", "3", "8"), 0),
+    ),
+}
+
+
+# First answer in each tuple is correct; game_new_round shuffles all four.
+GAME_CRYPTO_QUIZ = (
+    ("Which cipher uses a reversed alphabet?", ("Atbash", "Vigenère", "Hill", "Rail Fence"), 0),
+    ("What is the standard alphabet size for the usual Caesar cipher?", ("26", "16", "32", "64"), 0),
+    ("Which cipher uses matrix multiplication modulo 26?", ("Hill", "Bacon", "Atbash", "Rail Fence"), 0),
+    ("Which technique rearranges letters without substituting them?", ("Transposition", "Hashing", "Key exchange", "Digital signing"), 0),
+    ("Which machine used stepping wired rotors and a reflector?", ("Enigma", "Caesar disk", "Scytale", "Polybius square"), 0),
+    ("What was the Enigma plugboard used for?", ("Swapping pairs of letters", "Printing ciphertext", "Generating battery power", "Storing messages"), 0),
+    ("Which cipher uses a repeated keyword to select Caesar shifts?", ("Vigenère", "Atbash", "Rail Fence", "Bacon"), 0),
+    ("Which is an authenticated-encryption algorithm?", ("AES-GCM", "SHA-256", "Base64", "ROT13"), 0),
+    ("What is the AES block size in bits?", ("128", "64", "192", "256"), 0),
+    ("How many bits are in a SHA-256 digest?", ("256", "128", "160", "512"), 0),
+    ("Which primitive is primarily intended for digital signatures?", ("Ed25519", "AES-CTR", "Base64", "SHA-256 alone"), 0),
+    ("Which algorithm is intended for key agreement?", ("X25519", "CRC32", "Base32", "Atbash"), 0),
+    ("Which is a memory-hard password-based key derivation function?", ("scrypt", "CRC32", "Base64", "ROT13"), 0),
+    ("What is a public-key signature verified with?", ("The public verification key", "The private signing key only", "A random password", "The message length"), 0),
+    ("What is the main purpose of a random salt in password hashing?", ("Make identical passwords produce different hashes", "Hide the algorithm name", "Shorten all passwords", "Remove the need for a KDF"), 0),
+    ("Which property does authenticated encryption provide besides confidentiality?", ("Integrity/authenticity", "Guaranteed anonymity", "Data compression", "Faster internet"), 0),
+    ("What is Base64?", ("An encoding", "A public-key cipher", "A password KDF", "A digital signature"), 0),
+    ("What is the RSA modulus n in a basic two-prime RSA key?", ("The product p × q", "The sum p + q", "The difference p − q", "The public exponent e"), 0),
+    ("Which condition makes an Affine multiplier a invertible modulo 26?", ("gcd(a,26)=1", "a is even", "a is divisible by 13", "a=0"), 0),
+    ("What is a cryptographic hash collision?", ("Two different inputs with the same digest", "Two identical inputs", "A damaged key file", "A ciphertext with no padding"), 0),
+    ("What is the main danger of reusing a one-time-pad key?", ("Relationships between plaintexts can be exposed", "The alphabet becomes longer", "The pad gains entropy", "The ciphertext becomes compressed"), 0),
+    ("Which is a message authentication construction using a keyed hash?", ("HMAC", "ASCII", "Morse code", "Rail Fence"), 0),
+    ("Which property is provided by a properly verified digital signature?", ("Message integrity and signer authenticity", "Message secrecy by itself", "Guaranteed delivery", "Automatic compression"), 0),
+    ("What does a nonce mean in cryptographic protocols?", ("A value intended not to be reused in its required scope", "A secret password in every algorithm", "A hash collision", "A ciphertext block size"), 0),
+)
+
+GAME_CRYPTO_KEYS = ("LEMON", "CIPHER", "ROTOR", "ORBIT", "ZEBRA", "NAVAL", "SIGNAL", "QUARTZ")
+GAME_CRYPTO_MATRICES = ((3, 3, 2, 5), (5, 8, 17, 3), (7, 8, 11, 11))
+
+
+def game_crypto_square_text(key: str, labels: str = "12345") -> str:
+    square = keyed_square25(key)
+    return "```text\n  " + " ".join(labels) + "\n" + "\n".join(
+        labels[r] + " " + " ".join(square[r * 5:(r + 1) * 5]) for r in range(5)
+    ) + "\n```"
+
+
+def game_crypto_word(game: ChatGame) -> str:
+    # Avoid I/J ambiguity and Hill padding in puzzles where they matter.
+    candidates = [w for w in GAME_WORDS if w not in game.used and len(w) >= 6]
+    if game.kind in {"polybius_race", "adfgx_race", "bifid_race"}:
+        candidates = [w for w in candidates if "j" not in w]
+    if game.kind == "hill_race":
+        candidates = [w for w in candidates if len(w) % 2 == 0]
+    # The built-in bank contains enough eligible words for ten rounds.
+    if not candidates:
+        raise ValueError("Cryptography puzzle bank exhausted. Start a new game.")
+    word = secrets.choice(candidates)
+    game.used.add(word)
+    return word
+
+
+def game_crypto_word_puzzle(kind: str, word: str) -> str:
+    text = word.upper()
+    key = secrets.choice([k for k in GAME_CRYPTO_KEYS if k != text])
+    # Display all settings needed for deterministic decryption. Keep plaintext
+    # out of the public prompt, and use the same engines as /classical.
+    if kind == "atbash_race":
+        cipher = atbash_cipher(text)
+        settings = "Atbash: reverse the alphabet (A↔Z)."
+    elif kind == "affine_race":
+        a, b = secrets.choice((3, 5, 7, 9, 11, 15, 17, 19, 21, 23, 25)), secrets.randbelow(26)
+        cipher = affine_cipher(text, a, b)
+        settings = f"Affine: a={a}, b={b}; C=(aP+b) mod 26, A=0."
+    elif kind == "vigenere_race":
+        cipher = vigenere_cipher(text, key)
+        settings = f"Vigenère keyword: `{key}` (repeating)."
+    elif kind == "beaufort_race":
+        cipher = beaufort_cipher(text, key)
+        settings = f"Beaufort keyword: `{key}`; C=(K−P) mod 26, A=0."
+    elif kind == "autokey_race":
+        primer = key[:3]
+        cipher = autokey_cipher(text, primer)
+        settings = f"Plaintext Autokey primer: `{primer}`; extend with recovered plaintext."
+    elif kind == "gronsfeld_race":
+        digits = "".join(str(secrets.randbelow(9) + 1) for _ in range(3))
+        cipher = gronsfeld_cipher(text, digits)
+        settings = f"Gronsfeld repeating numeric key: `{digits}`."
+    elif kind == "rail_fence_race":
+        rails = secrets.choice((2, 3, 4))
+        cipher = rail_fence(text, rails)
+        settings = f"Rail Fence: {rails} rails, start at the top, no offset."
+    elif kind == "columnar_race":
+        # Distinct key letters remove ties in the column order.
+        key = secrets.choice(("ZEBRA", "LEMON", "ORBIT", "ROCK", "STAR"))
+        cipher = columnar_encrypt(text, key)
+        settings = f"Columnar transposition key: `{key}`; rows filled left to right, read columns in alphabetical key order, no padding."
+    elif kind == "hill_race":
+        a, b, c, d = secrets.choice(GAME_CRYPTO_MATRICES)
+        cipher = hill2_cipher(text, a, b, c, d)
+        settings = f"Hill 2×2 matrix: `[{a} {b}; {c} {d}]`; column vectors, mod 26, A=0, no padding."
+    elif kind == "polybius_race":
+        cipher = polybius_cipher(text, key)
+        settings = f"Polybius key: `{key}`; coordinates are row then column. I/J share a cell; answer contains no J.\n" + game_crypto_square_text(key)
+    elif kind == "bacon_race":
+        cipher = bacon_cipher(text).upper()
+        settings = "Bacon 26-letter variant: A=0, B=1; each five-symbol group is a letter (AAAAA=A, AAAAB=B)."
+    elif kind == "adfgx_race":
+        trans = secrets.choice(("ZEBRA", "ORBIT", "LEMON", "STAR"))
+        cipher = adfg_cipher(text, key, trans, "ADFGX")
+        settings = f"ADFGX square key `{key}`, transposition key `{trans}`; no padding, I/J combined (answer contains no J).\n" + game_crypto_square_text(key, "ADFGX")
+    elif kind == "enigma_race":
+        rotors = random.SystemRandom().sample(["I", "II", "III", "IV", "V"], 3)
+        positions = "".join(secrets.choice(ALPHABET) for _ in range(3))
+        reflector = secrets.choice(("B", "C"))
+        rings = [secrets.randbelow(26) + 1 for _ in range(3)]
+        plugs = random.SystemRandom().sample(ALPHABET, 4)
+        plugboard = " ".join("".join(plugs[n:n + 2]) for n in (0, 2))
+        cipher = EnigmaMachine("M3", rotors, reflector, rings, positions, plugboard).transform(text)
+        settings = f"Enigma M3: rotors (left→right) `{' '.join(rotors)}`, reflector `{reflector}`, rings `{' '.join(map(str, rings))}`, initial positions `{positions}`, plugboard `{plugboard}`."
+    elif kind == "bifid_race":
+        period = secrets.choice((3, 4, 5, 6))
+        cipher = bifid_cipher(text, key, period)
+        settings = f"Bifid key `{key}`, period {period}; I/J combined (answer contains no J).\n" + game_crypto_square_text(key)
+    else:
+        raise ValueError("Unknown cryptography word puzzle.")
+    return f"Decrypt `{cipher}`.\n{settings}\nSubmit one English word."
+
+
+@dataclass
+class ChatGame:
+    kind: str
+    host: int
+    players: list[int]
+    rounds: int = 5
+    phase: str = "lobby"
+    touched: float = field(default_factory=time.monotonic)
+    revision: int = field(default_factory=lambda: next(_GAME_REVISIONS))
+    turn: int = 0
+    round_no: int = 0
+    scores: dict[int, int] = field(default_factory=dict)
+    board: list[str] = field(default_factory=list)
+    locked: dict[int, str] = field(default_factory=dict)
+    attempted: set[int] = field(default_factory=set)
+    used: set[str] = field(default_factory=set)
+    prompt: str = ""
+    secret: str = ""
+    answer_options: tuple[str, ...] = ()
+    wrong: int = 0
+    guesses: set[str] = field(default_factory=set)
+    low: int = 1
+    high: int = 100
+    result: str = ""
+    heaps: list[int] = field(default_factory=list)
+    total: int = 0
+    matched: set[int] = field(default_factory=set)
+    history: list[str] = field(default_factory=list)
+    fleets: dict[int, list[set[int]]] = field(default_factory=dict)
+    shots: dict[int, set[int]] = field(default_factory=dict)
+    edges: set[tuple[int, int]] = field(default_factory=set)
+    unbanked: int = 0
+    quiet_moves: int = 0
+
+
+CHAT_GAMES: dict[int, ChatGame] = {}
+
+
+def game_touch(game: ChatGame) -> None:
+    game.touched = time.monotonic()
+    game.revision = next(_GAME_REVISIONS)
+
+
+def game_user(uid: int) -> str:
+    return f"<@{uid}>"
+
+
+def game_scores(game: ChatGame) -> str:
+    return " | ".join(f"{game_user(uid)}: {game.scores.get(uid, 0)}" for uid in game.players)
+
+
+def game_finish(game: ChatGame, result: str) -> None:
+    game.phase = "finished"
+    game.result = result
+    game.locked.clear()
+    game.secret = ""
+    game_touch(game)
+
+
+def game_score_finish(game: ChatGame) -> None:
+    best = max(game.scores.values(), default=0)
+    winners = [uid for uid in game.players if game.scores.get(uid, 0) == best]
+    if len(winners) == 1:
+        result = f"Winner: {game_user(winners[0])} ({best} points)."
+    else:
+        result = f"Draw: {', '.join(map(game_user, winners))} ({best} points each)."
+    game_finish(game, result)
+
+
+def game_new_round(game: ChatGame) -> None:
+    game.round_no += 1
+    game.attempted.clear()
+    game.answer_options = ()
+    if game.kind in GAME_CRYPTO_WORD_TYPES:
+        game.secret = game_crypto_word(game)
+        game.prompt = game_crypto_word_puzzle(game.kind, game.secret)
+    elif game.kind == "rsa_race":
+        p, q = random.SystemRandom().sample((11, 13, 19, 23, 29, 31, 37, 41, 47, 53), 2)
+        n = p * q
+        e = 17
+        m = secrets.randbelow(min(n - 3, 98)) + 2
+        game.secret = str(pow(m, e, n))
+        game.prompt = f"Toy textbook RSA: m={m}, public exponent e={e}, modulus n={n}. Compute m^e mod n (decimal). No padding; educational only."
+    elif game.kind == "dh_race":
+        p, g = secrets.choice(((23, 5), (47, 5), (59, 2)))
+        a, b = random.SystemRandom().sample(range(2, p - 1), 2)
+        public_b = pow(g, b, p)
+        game.secret = str(pow(public_b, a, p))
+        game.prompt = f"Toy Diffie-Hellman: prime p={p}, generator g={g}, Alice's private exponent a={a}, Bob's public value B={public_b}. Compute B^a mod p (decimal)."
+    elif game.kind in GAME_QUIZ_TYPES:
+        if game.kind == "hash_race":
+            target = secrets.choice([w for w in GAME_WORDS if w not in game.used])
+            game.used.add(target)
+            distractors = random.SystemRandom().sample([w for w in GAME_WORDS if w != target], 3)
+            digest = hashlib.sha256(target.encode("ascii")).hexdigest()
+            question = f"Which lowercase ASCII word has SHA-256 digest\n`{digest}`\n(no newline or spaces)?"
+            choices, correct = (target, *distractors), 0
+        elif game.kind == "capitals":
+            country, capital = secrets.choice([pair for pair in GAME_CAPITALS if pair[0] not in game.used])
+            game.used.add(country)
+            distractors = random.SystemRandom().sample([c for _, c in GAME_CAPITALS if c != capital], 3)
+            question, choices, correct = f"What is the capital of {country}?", (capital, *distractors), 0
+        else:
+            bank = (GAME_TRIVIA if game.kind == "trivia" else GAME_RIDDLES if game.kind == "riddles"
+                    else GAME_CRYPTO_QUIZ if game.kind == "crypto_quiz" else GAME_EXTRA_QUIZZES[game.kind])
+            question, choices, correct = secrets.choice([q for q in bank if q[0] not in game.used])
+            game.used.add(question)
+        # Shuffle choices, retaining the actual correct answer.
+        answer = choices[correct]
+        shuffled = list(choices)
+        random.SystemRandom().shuffle(shuffled)
+        game.answer_options = tuple(shuffled)
+        game.secret = str(shuffled.index(answer) + 1)
+        game.prompt = question + "\n" + "\n".join(f"{i}. {choice}" for i, choice in enumerate(shuffled, 1))
+    elif game.kind == "math_race":
+        op = secrets.choice(("+", "-", "*"))
+        a, b = secrets.randbelow(90) + 10, secrets.randbelow(90) + 10
+        if op == "*":
+            a, b = secrets.randbelow(19) + 2, secrets.randbelow(12) + 2
+        answer = a + b if op == "+" else a - b if op == "-" else a * b
+        game.prompt, game.secret = f"{a} {op} {b} = ?", str(answer)
+    elif game.kind == "binary_race":
+        n = secrets.randbelow(240) + 16
+        game.prompt, game.secret = f"Convert binary `{n:b}` to decimal.", str(n)
+    elif game.kind in {"hex_race", "roman_race"}:
+        n = secrets.randbelow(990) + 10
+        label = f"hexadecimal `{n:X}`" if game.kind == "hex_race" else f"Roman numeral `{game_roman(n)}`"
+        game.prompt, game.secret = f"Convert {label} to decimal.", str(n)
+    elif game.kind == "morse_race":
+        word = secrets.choice([w for w in GAME_WORDS if w not in game.used])
+        game.used.add(word)
+        game.secret = word
+        game.prompt = "Decode Morse: `" + " ".join(GAME_MORSE[c] for c in word) + "`"
+    elif game.kind == "sequence":
+        start = secrets.randbelow(19) + 1
+        if secrets.randbelow(2):
+            step = secrets.choice((-7, -5, -3, -2, 2, 3, 5, 7))
+            nums = [start + i * step for i in range(5)]
+            label = "Arithmetic sequence"
+        else:
+            ratio = secrets.choice((2, 3, 4))
+            nums = [start * ratio ** i for i in range(5)]
+            label = "Geometric sequence"
+        game.prompt = label + ": " + ", ".join(map(str, nums[:4])) + ", ?"
+        game.secret = str(nums[-1])
+    elif game.kind == "caesar_race":
+        word = secrets.choice([w for w in GAME_WORDS if w not in game.used])
+        game.used.add(word)
+        shift = secrets.randbelow(25) + 1
+        cipher = "".join(chr((ord(c) - 97 + shift) % 26 + 65) for c in word)
+        game.secret, game.prompt = word, f"Decrypt `{cipher}` (Caesar encryption shift +{shift})."
+    else:
+        word = secrets.choice([w for w in GAME_WORDS if w not in game.used])
+        game.used.add(word)
+        shuffled = list(word)
+        for _ in range(20):
+            random.SystemRandom().shuffle(shuffled)
+            if "".join(shuffled) != word:
+                break
+        if "".join(shuffled) == word:
+            shuffled = list(word[1:] + word[0])
+        game.secret, game.prompt = word, "Unscramble: **" + "".join(shuffled).upper() + "**"
+
+
+def game_begin_state(game: ChatGame) -> None:
+    if game.phase != "lobby" or len(game.players) < 2:
+        raise ValueError("At least two players must join the lobby before beginning.")
+    if (game.kind not in GAME_RULES or len(game.players) > GAME_RULES[game.kind][1]
+            or len(set(game.players)) != len(game.players) or game.host not in game.players
+            or not 3 <= game.rounds <= 10):
+        raise ValueError("The lobby settings are invalid. Create a new lobby.")
+    game.phase = "playing"
+    game.scores = dict.fromkeys(game.players, 0)
+    game.turn = 0
+    if game.kind == "tic_tac_toe":
+        game.board = ["."] * 9
+    elif game.kind == "connect_four":
+        game.board = ["."] * 42
+    elif game.kind == "rock_paper_scissors":
+        game.round_no = 1
+    elif game.kind in GAME_RACE_TYPES:
+        game_new_round(game)
+    elif game.kind == "hangman":
+        game.secret = secrets.choice(GAME_WORDS)
+    elif game.kind == "guess_number":
+        game.secret = str(secrets.randbelow(100) + 1)
+    elif game.kind == "gomoku":
+        game.board = ["."] * 81
+    elif game.kind == "reversi":
+        game.board = ["."] * 64
+        game.board[27] = game.board[36] = "O"
+        game.board[28] = game.board[35] = "X"
+    elif game.kind == "nim":
+        game.heaps = [3, 5, 7]
+    elif game.kind == "take_21":
+        game.total = 0
+    elif game.kind == "memory":
+        game.board = list("ABCDEFGH" * 2)
+        random.SystemRandom().shuffle(game.board)
+    elif game.kind == "mastermind":
+        game.secret = "".join(str(secrets.randbelow(6) + 1) for _ in range(4))
+    elif game.kind == "checkers":
+        game.board = ["o" if r < 3 and (r+c)%2 else "x" if r >= 5 and (r+c)%2 else "." for r in range(8) for c in range(8)]
+    elif game.kind == "hex":
+        game.board = ["."] * 49
+    elif game.kind == "battleship":
+        game.fleets = {uid: game_make_fleet() for uid in game.players}
+        game.shots = {uid: set() for uid in game.players}
+    elif game.kind == "dots_boxes":
+        game.board = ["."] * 9
+    elif game.kind == "fizzbuzz":
+        game.total = 1
+    elif game.kind == "pig":
+        game.unbanked = 0
+    game_touch(game)
+
+
+def game_line_won(board: list[str], rows: int, columns: int, needed: int, mark: str) -> bool:
+    for r in range(rows):
+        for c in range(columns):
+            for dr, dc in ((0, 1), (1, 0), (1, 1), (1, -1)):
+                er, ec = r + (needed - 1) * dr, c + (needed - 1) * dc
+                if 0 <= er < rows and 0 <= ec < columns and all(
+                    board[(r + n * dr) * columns + c + n * dc] == mark for n in range(needed)
+                ):
+                    return True
+    return False
+
+
+def game_grid_index(value: str, size: int) -> int:
+    if not re.fullmatch(r"[a-i][1-9]", value):
+        raise ValueError(f"Use a square such as A1–{chr(64 + size)}{size}.")
+    c, r = ord(value[0]) - 97, int(value[1]) - 1
+    if not (0 <= r < size and 0 <= c < size):
+        raise ValueError("Square is outside the board.")
+    return r * size + c
+
+
+def game_grid_label(index: int, size: int) -> str:
+    return chr(65 + index % size) + str(index // size + 1)
+
+
+def game_grid_render(board: list[str], size: int) -> str:
+    rows = ["  " + " ".join(chr(65 + c) for c in range(size))]
+    rows += [f"{r + 1} " + " ".join(board[r * size:(r + 1) * size]) for r in range(size)]
+    return "```text\n" + "\n".join(rows) + "\n```"
+
+
+def game_reversi_flips(board: list[str], index: int, mark: str) -> list[int]:
+    if board[index] != ".":
+        return []
+    other = "O" if mark == "X" else "X"
+    row, col = divmod(index, 8)
+    flips = []
+    for dr in (-1, 0, 1):
+        for dc in (-1, 0, 1):
+            if not (dr or dc):
+                continue
+            r, c = row + dr, col + dc
+            line = []
+            while 0 <= r < 8 and 0 <= c < 8 and board[r * 8 + c] == other:
+                line.append(r * 8 + c)
+                r, c = r + dr, c + dc
+            if line and 0 <= r < 8 and 0 <= c < 8 and board[r * 8 + c] == mark:
+                flips.extend(line)
+    return flips
+
+
+def game_reversi_moves(board: list[str], mark: str) -> list[int]:
+    return [i for i in range(64) if game_reversi_flips(board, i, mark)]
+
+
+def game_mastermind_feedback(secret: str, guess: str) -> tuple[int, int]:
+    exact = sum(a == b for a, b in zip(secret, guess))
+    shared = sum((collections.Counter(secret) & collections.Counter(guess)).values())
+    return exact, shared - exact
+
+
+def game_roman(n: int) -> str:
+    parts = []
+    for value, label in ((1000, 'M'), (900, 'CM'), (500, 'D'), (400, 'CD'), (100, 'C'), (90, 'XC'), (50, 'L'), (40, 'XL'), (10, 'X'), (9, 'IX'), (5, 'V'), (4, 'IV'), (1, 'I')):
+        count, n = divmod(n, value)
+        parts.append(label * count)
+    return ''.join(parts)
+
+
+def game_hex_won(board: list[str], mark: str, size: int = 7) -> bool:
+    start = [i for i in (range(size) if mark == 'X' else range(0, size * size, size)) if board[i] == mark]
+    seen = set(start)
+    while start:
+        i = start.pop()
+        r, c = divmod(i, size)
+        if (mark == 'X' and r == size - 1) or (mark == 'O' and c == size - 1):
+            return True
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, 1), (1, -1)):
+            nr, nc = r + dr, c + dc
+            j = nr * size + nc
+            if 0 <= nr < size and 0 <= nc < size and j not in seen and board[j] == mark:
+                seen.add(j)
+                start.append(j)
+    return False
+
+
+def game_checker_steps(board: list[str], index: int, capture: bool) -> list[tuple[int, int | None]]:
+    piece = board[index]
+    if piece == '.':
+        return []
+    r, c = divmod(index, 8)
+    direction = -1 if piece.lower() == 'x' else 1
+    dirs = (-1, 1) if piece.isupper() else (direction,)
+    moves = []
+    for dr in dirs:
+        for dc in (-1, 1):
+            distance = 2 if capture else 1
+            nr, nc = r + dr * distance, c + dc * distance
+            if not (0 <= nr < 8 and 0 <= nc < 8):
+                continue
+            dest = nr * 8 + nc
+            if board[dest] != '.':
+                continue
+            mid = (r + dr) * 8 + c + dc
+            if capture and (board[mid] == '.' or board[mid].lower() == piece.lower()):
+                continue
+            moves.append((dest, mid if capture else None))
+    return moves
+
+
+def game_checker_has_move(board: list[str], mark: str) -> bool:
+    return any(game_checker_steps(board, i, True) or game_checker_steps(board, i, False)
+               for i, p in enumerate(board) if p.lower() == mark)
+
+
+def game_checkers_move(game: ChatGame, uid: int, value: str) -> str:
+    squares = re.split(r'[\s,>\-]+', value)
+    if not 2 <= len(squares) <= 13:
+        raise ValueError('Enter start and destination, or a full jump chain (e.g. A6 C4 E2).')
+    path = [game_grid_index(s, 8) for s in squares]
+    board = game.board.copy()  # do not mutate the actual board until all jumps are validated
+    mark = 'x' if game.turn == 0 else 'o'
+    current = path[0]
+    piece = board[current]
+    if piece.lower() != mark:
+        raise ValueError('Select one of your own pieces.')
+    capture = any(game_checker_steps(board, i, True) for i, p in enumerate(board) if p.lower() == mark)
+    if not capture and len(path) != 2:
+        raise ValueError('A normal move has exactly two squares.')
+    promoted = False
+    captured = 0
+    for step, dest in enumerate(path[1:], 1):
+        moves = dict(game_checker_steps(board, current, capture))
+        if dest not in moves:
+            raise ValueError('Illegal move. A capture is mandatory if one is available.')
+        mid = moves[dest]
+        board[current] = '.'
+        if mid is not None:
+            board[mid] = '.'
+            captured += 1
+        board[dest] = piece
+        current = dest
+        if piece.islower() and dest // 8 == (0 if mark == 'x' else 7):
+            board[dest] = piece.upper()
+            promoted = True
+            if step != len(path) - 1:
+                raise ValueError('Promotion ends the turn under English draughts rules.')
+            break
+    if capture and not promoted and game_checker_steps(board, current, True):
+        raise ValueError('Continue the capture chain in the same move.')
+    game.board = board
+    game.quiet_moves = 0 if captured or piece.islower() else game.quiet_moves + 1
+    if not game_checker_has_move(board, 'o' if mark == 'x' else 'x'):
+        game_finish(game, f'{game_user(uid)} wins: the opponent has no legal moves.')
+    elif game.quiet_moves >= 80:
+        game_finish(game, 'Draw: 40 moves per player without a capture or man move.')
+    return f'{game_user(uid)} played {value.upper()}' + (f' and captured {captured}.' if captured else '.') + (' Promoted to king.' if promoted else '')
+
+
+def game_make_fleet() -> list[set[int]]:
+    # Enumerate placements instead of using an unbounded random retry loop.
+    fleet = []
+    occupied = set()
+    for length in (3, 2, 2):
+        options = []
+        for r in range(6):
+            for c in range(6):
+                for dr, dc in ((1, 0), (0, 1)):
+                    if r + dr * (length - 1) >= 6 or c + dc * (length - 1) >= 6:
+                        continue
+                    cells = {(r + k * dr) * 6 + c + k * dc for k in range(length)}
+                    if not cells & occupied:
+                        options.append(cells)
+        cells = secrets.choice(options)
+        fleet.append(cells)
+        occupied.update(cells)
+    return fleet
+
+
+def game_fleet_board(game: ChatGame, defender: int, *, own: bool = False) -> str:
+    occupied = set().union(*game.fleets[defender])
+    shots = game.shots[defender]
+    cells = [('X' if i in occupied else 'o') if i in shots else ('S' if own and i in occupied else '.') for i in range(36)]
+    return game_grid_render(cells, 6)
+
+
+def game_box_edges(row: int, col: int) -> set[tuple[int, int]]:
+    a = row * 4 + col
+    return {(a, a + 1), (a + 4, a + 5), (a, a + 4), (a + 1, a + 5)}
+
+
+def game_boxes_render(game: ChatGame) -> str:
+    lines = ['  A   B   C   D']
+    for r in range(4):
+        base = r * 4
+        lines.append(str(r + 1) + ' ' + ''.join('+' + ('---' if (base+c, base+c+1) in game.edges else '   ') for c in range(3)) + '+')
+        if r < 3:
+            lines.append('  ' + ''.join(('|' if (base+c, base+c+4) in game.edges else ' ') + f' {game.board[r*3+c] if game.board[r*3+c] != "." else " "} ' for c in range(3)) + ('|' if (base+3, base+7) in game.edges else ' '))
+    return '```text\n' + '\n'.join(lines) + '\n```'
+
+
+def game_fizz_answer(number: int) -> str:
+    return ('fizz' if number % 3 == 0 else '') + ('buzz' if number % 5 == 0 else '') or str(number)
+
+
+def game_key(value: str) -> str:
+    return re.sub(r'[^a-z0-9]+', '', value.casefold())
+
+
+def game_resolve_kind(value: str) -> str:
+    key = game_key(value)
+    for kind, (title, _, _) in GAME_RULES.items():
+        if key and key in (game_key(kind), game_key(title)):
+            return kind
+    aliases = {'othello': 'reversi', 'draughts': 'checkers', 'battleships': 'battleship', 'dotsandboxes': 'dots_boxes', 'pig': 'pig'}
+    if key in aliases:
+        return aliases[key]
+    raise ValueError('Unknown game. Use /game list or type a game name in the autocomplete field.')
+
+
+def game_match_kinds(value: str) -> list[str]:
+    key = game_key(value)
+    if key in {"crypto", "cryptography", "cipher", "ciphers", "cryptogames"}:
+        return [kind for kind in GAME_RULES if kind in GAME_CRYPTO_TYPES][:25]
+    kinds = [kind for kind, (title, _, _) in GAME_RULES.items() if not key or key in game_key(kind) or key in game_key(title)]
+    if key:
+        try:
+            exact = game_resolve_kind(value)
+        except ValueError:
+            pass
+        else:
+            kinds = [exact] + [kind for kind in kinds if kind != exact]
+    return kinds[:25]
+
+
+
+def game_render(game: ChatGame) -> str:
+    title = GAME_RULES[game.kind][0]
+    lines = [f"**{title}** · update {game.revision}"]
+    if game.phase == "lobby":
+        lines += [f"Host: {game_user(game.host)}", "Players: " + ", ".join(map(game_user, game.players)),
+                  f"Capacity: {len(game.players)}/{GAME_RULES[game.kind][1]}", GAME_RULES[game.kind][2],
+                  "Use `/game join` to join, then the host uses `/game begin`."]
+        return "\n".join(lines)
+    if game.phase == "finished":
+        lines.append(game.result)
+    if game.kind in {"tic_tac_toe", "connect_four"} and game.board:
+        cols = 3 if game.kind == "tic_tac_toe" else 7
+        if cols == 3:
+            cells = [str(n + 1) if mark == "." else mark for n, mark in enumerate(game.board)]
+            board = "\n".join(" | ".join(cells[i:i + 3]) for i in range(0, 9, 3))
+        else:
+            board = "1 2 3 4 5 6 7\n" + "\n".join(" ".join(game.board[i:i + 7]) for i in range(0, 42, 7))
+        lines += [f"X: {game_user(game.players[0])}  O: {game_user(game.players[1])}", f"```text\n{board}\n```"]
+    if game.kind in {"gomoku", "reversi"} and game.board:
+        size = 9 if game.kind == "gomoku" else 8
+        lines += [f"X: {game_user(game.players[0])}  O: {game_user(game.players[1])}", game_grid_render(game.board, size)]
+        if game.kind == "reversi":
+            lines.append(f"Discs: X={game.board.count('X')} | O={game.board.count('O')}")
+            if game.phase == "playing":
+                legal = game_reversi_moves(game.board, "X" if game.turn == 0 else "O")
+                lines.append("Legal moves: " + ", ".join(game_grid_label(i, 8) for i in legal))
+    elif game.kind == "nim":
+        lines.append("Heaps: " + " | ".join(f"{i}: {n}" for i, n in enumerate(game.heaps, 1)))
+    elif game.kind == "take_21":
+        lines.append(f"Total: **{game.total}/21**")
+    elif game.kind == "memory" and game.board:
+        cells = [f" {mark}" if i in game.matched else f"{i + 1:2}" for i, mark in enumerate(game.board)]
+        lines.append("```text\n" + "\n".join(" ".join(cells[i:i+4]) for i in range(0, 16, 4)) + "\n```")
+        lines.append(f"Matched pairs: {len(game.matched)//2}/8")
+    elif game.kind == "mastermind":
+        lines += [f"Guesses: {len(game.history)}/12", "\n".join(game.history) or "No guesses yet."]
+    if game.kind in {"checkers", "hex"} and game.board:
+        lines.append(f"X: {game_user(game.players[0])} | O: {game_user(game.players[1])}")
+        if game.kind == "checkers":
+            lines += [game_grid_render(game.board, 8), "Lowercase = men; uppercase = kings. X moves toward row 1; O toward row 8."]
+        else:
+            rows = ["  A B C D E F G"] + [" " * r + f"{r+1} " + " ".join(game.board[r*7:(r+1)*7]) for r in range(7)]
+            lines += ["```text\n" + "\n".join(rows) + "\n```", "X: top to bottom | O: left to right"]
+    elif game.kind == "battleship" and game.fleets:
+        for uid in game.players:
+            hits = len(set().union(*game.fleets[uid]) & game.shots[uid])
+            lines += [f"Target board of {game_user(uid)} · {hits}/7 cells hit", game_fleet_board(game, uid)]
+        lines.append("X = hit, o = miss, . = unknown. Use /game fleet privately to view your ships.")
+    elif game.kind == "dots_boxes" and game.board:
+        lines += [f"X: {game_user(game.players[0])} | O: {game_user(game.players[1])}", game_boxes_render(game)]
+    elif game.kind == "pig" and game.phase == "playing":
+        lines.append(f"Unbanked points this turn: **{game.unbanked}**. Enter roll or hold.")
+    elif game.kind == "fizzbuzz" and game.phase == "playing":
+        lines.append(f"Current number: **{game.total}**/30")
+    if game.kind in GAME_RACE_TYPES | {"rock_paper_scissors", "memory", "dice_race", "dots_boxes", "pig", "fizzbuzz"}:
+        lines.append("Scores: " + game_scores(game))
+    if game.phase != "playing":
+        return "\n".join(lines + ["Use `/game start` for a new game."])
+    if game.kind in GAME_RACE_TYPES:
+        lines += [f"Round {game.round_no}/{game.rounds}", game.prompt,
+                  f"Answers received: {len(game.attempted)}/{len(game.players)}. Use `/game move`."]
+    elif game.kind == "rock_paper_scissors":
+        lines += [f"Round {game.round_no}/9 · first to 2 wins", f"Choices locked: {len(game.locked)}/2",
+                  "Use `/game move` with rock, paper or scissors. First choice stays private."]
+    else:
+        if game.kind == "hangman":
+            hidden = " ".join(c.upper() if c in game.guesses else "_" for c in game.secret)
+            lines += [f"Word: `{hidden}`", f"Mistakes: {game.wrong}/6", "Letters tried: " + (", ".join(sorted(g for g in game.guesses if len(g) == 1)) or "none")]
+        elif game.kind == "guess_number":
+            lines.append(f"Possible range: **{game.low}–{game.high}**")
+        lines += [f"Turn: {game_user(game.players[game.turn])}", "Use `/game move` to play."]
+    return "\n".join(lines)
+
+
+def game_advance_race(game: ChatGame) -> None:
+    if game.round_no >= game.rounds:
+        game_score_finish(game)
+    else:
+        game_new_round(game)
+
+
+def game_answer_label(game: ChatGame) -> str:
+    return game.answer_options[int(game.secret) - 1] if game.kind in GAME_QUIZ_TYPES else game.secret
+
+
+def game_apply_move(game: ChatGame, uid: int, move: str, expected_round: int | None = None,
+                    expected_revision: int | None = None) -> tuple[str, bool]:
+    """Return (event, private). No await in a state transition: concurrent callbacks cannot interleave."""
+    if game.phase != "playing" or uid not in game.players:
+        raise ValueError("Join a game and wait for it to begin before playing.")
+    if expected_round is not None and expected_round != game.round_no:
+        raise ValueError("That round is no longer active. Check `/game status`.")
+    if expected_revision is not None and expected_revision != game.revision:
+        raise ValueError("The board changed. Check `/game status` and use its current update number.")
+    value = move.strip().casefold()
+    if not value or len(value) > 100:
+        raise ValueError("Enter a move of 1–100 characters.")
+    if game.kind == "rock_paper_scissors":
+        if value not in {"rock", "paper", "scissors"}:
+            raise ValueError("Choose rock, paper or scissors.")
+        if uid in game.locked:
+            raise ValueError("Your choice is already locked for this round.")
+        game.locked[uid] = value
+        game_touch(game)
+        if len(game.locked) < 2:
+            return "Choice locked privately. Waiting for the other player.", True
+        a, b = game.players
+        av, bv = game.locked[a], game.locked[b]
+        event = f"{game_user(a)}: **{av}** · {game_user(b)}: **{bv}**."
+        if av == bv:
+            event += " Round drawn."
+        else:
+            winner = a if (av, bv) in {("rock", "scissors"), ("paper", "rock"), ("scissors", "paper")} else b
+            game.scores[winner] += 1
+            event += f" Round winner: {game_user(winner)}."
+        game.locked.clear()
+        if max(game.scores.values()) >= 2 or game.round_no >= 9:
+            game_score_finish(game)
+        else:
+            game.round_no += 1
+        return event, False
+    if game.kind in GAME_RACE_TYPES:
+        if uid in game.attempted:
+            raise ValueError("You have already answered this round.")
+        if game.kind in GAME_QUIZ_TYPES:
+            if value not in {"1", "2", "3", "4"}:
+                matches = [str(i) for i, option in enumerate(game.answer_options, 1) if option.casefold() == value]
+                if not matches:
+                    raise ValueError("Enter an option from 1 to 4, or its exact text.")
+                value = matches[0]
+        elif game.kind in GAME_INTEGER_TYPES:
+            if not re.fullmatch(r"[+-]?[0-9]{1,8}", value):
+                raise ValueError("Enter an integer.")
+            value = str(int(value))
+        elif not re.fullmatch(r"[a-z]+", value):
+            raise ValueError("Enter a single English word.")
+        game.attempted.add(uid)
+        game_touch(game)
+        if value == game.secret:
+            answer = game_answer_label(game)
+            game.scores[uid] += 1
+            game_advance_race(game)
+            return f"Correct! {game_user(uid)} earns 1 point. Answer: **{answer}**.", False
+        if len(game.attempted) == len(game.players):
+            answer = game_answer_label(game)
+            game_advance_race(game)
+            return f"Nobody answered correctly. Answer: **{answer}**.", False
+        return "Incorrect; your answer is locked for this round. Other players may still answer.", True
+    if game.players[game.turn] != uid:
+        raise ValueError("It is not your turn.")
+    if game.kind in {"tic_tac_toe", "connect_four"}:
+        limit = 9 if game.kind == "tic_tac_toe" else 7
+        if value not in {str(n) for n in range(1, limit + 1)}:
+            raise ValueError(f"Choose a number from 1 to {limit}.")
+        col = int(value) - 1
+        if game.kind == "tic_tac_toe":
+            rows, cols, needed, index = 3, 3, 3, col
+            if game.board[index] != ".":
+                raise ValueError("That square is occupied.")
+        else:
+            rows, cols, needed = 6, 7, 4
+            index = next((r * 7 + col for r in range(5, -1, -1) if game.board[r * 7 + col] == "."), -1)
+            if index < 0:
+                raise ValueError("That column is full.")
+        mark = "X" if game.turn == 0 else "O"
+        game.board[index] = mark
+        if game_line_won(game.board, rows, cols, needed, mark):
+            game_finish(game, f"Winner: {game_user(uid)} ({mark})!")
+        elif "." not in game.board:
+            game_finish(game, "Draw: the board is full.")
+        event = f"{game_user(uid)} played {value}."
+    elif game.kind == "gomoku":
+        index = game_grid_index(value, 9)
+        if game.board[index] != ".":
+            raise ValueError("That square is occupied.")
+        mark = "X" if game.turn == 0 else "O"
+        game.board[index] = mark
+        if game_line_won(game.board, 9, 9, 5, mark):
+            game_finish(game, f"Winner: {game_user(uid)} ({mark})!")
+        elif "." not in game.board:
+            game_finish(game, "Draw: the board is full.")
+        event = f"{game_user(uid)} placed {mark} at {value.upper()}."
+    elif game.kind == "reversi":
+        index = game_grid_index(value, 8)
+        mark = "X" if game.turn == 0 else "O"
+        other = "O" if mark == "X" else "X"
+        flips = game_reversi_flips(game.board, index, mark)
+        if not flips:
+            raise ValueError("That move does not capture an opposing disc. Choose a legal move.")
+        for i in [index, *flips]:
+            game.board[i] = mark
+        event = f"{game_user(uid)} played {value.upper()} and flipped {len(flips)} disc(s)."
+        if game_reversi_moves(game.board, other):
+            game.turn = 1 - game.turn
+        elif game_reversi_moves(game.board, mark):
+            event += " Opponent has no legal move; play again."
+        else:
+            x, o = game.board.count("X"), game.board.count("O")
+            if x == o:
+                game_finish(game, f"Draw: {x} discs each.")
+            else:
+                game_finish(game, f"Winner: {game_user(game.players[0 if x > o else 1])} ({max(x,o)} discs).")
+        game_touch(game)
+        return event, False
+    elif game.kind == "nim":
+        match = re.fullmatch(r"([1-3])[ ,]+([1-9][0-9]?)", value)
+        if not match:
+            raise ValueError("Enter heap and amount, e.g. 2 3.")
+        heap, amount = int(match[1]) - 1, int(match[2])
+        if amount > game.heaps[heap]:
+            raise ValueError("That heap does not contain enough stones.")
+        game.heaps[heap] -= amount
+        event = f"{game_user(uid)} removed {amount} from heap {heap + 1}."
+        if not any(game.heaps):
+            game_finish(game, f"{game_user(uid)} wins by taking the last stone!")
+    elif game.kind == "take_21":
+        if value not in {"1", "2", "3"} or game.total + int(value) > 21:
+            raise ValueError("Add 1, 2 or 3 without exceeding 21.")
+        game.total += int(value)
+        event = f"{game_user(uid)} added {value}: total {game.total}."
+        if game.total == 21:
+            game_finish(game, f"{game_user(uid)} reached 21 and wins!")
+    elif game.kind == "memory":
+        match = re.fullmatch(r"([0-9]{1,2})[ ,]+([0-9]{1,2})", value)
+        if not match:
+            raise ValueError("Enter two card numbers, e.g. 3 12.")
+        a, b = int(match[1]) - 1, int(match[2]) - 1
+        if not (0 <= a < 16 and 0 <= b < 16) or a == b or a in game.matched or b in game.matched:
+            raise ValueError("Choose two different unmatched cards from 1 to 16.")
+        event = f"{game_user(uid)} revealed {a+1}: **{game.board[a]}**, {b+1}: **{game.board[b]}**."
+        if game.board[a] == game.board[b]:
+            game.matched.update((a, b))
+            game.scores[uid] += 1
+            if len(game.matched) == 16:
+                game_score_finish(game)
+            else:
+                event += " Match! Play again."
+            game_touch(game)
+            return event, False
+        event += " No match; cards are hidden again."
+    elif game.kind == "dice_race":
+        if value != "roll":
+            raise ValueError("Enter roll to roll a six-sided die.")
+        roll = secrets.randbelow(6) + 1
+        game.scores[uid] += roll
+        event = f"{game_user(uid)} rolled {roll}. Total: {game.scores[uid]}."
+        if game.scores[uid] >= 30:
+            game_finish(game, f"{game_user(uid)} wins with {game.scores[uid]} points!")
+    elif game.kind == "mastermind":
+        if not re.fullmatch(r"[1-6]{4}", value):
+            raise ValueError("Enter exactly four digits from 1 to 6, e.g. 1126.")
+        if value in game.guesses:
+            raise ValueError("That code has already been tried.")
+        game.guesses.add(value)
+        exact, misplaced = game_mastermind_feedback(game.secret, value)
+        game.history.append(f"`{value}` — {exact} exact, {misplaced} misplaced")
+        event = f"{game_user(uid)} guessed `{value}`: {exact} exact, {misplaced} misplaced."
+        if exact == 4:
+            game_finish(game, f"Everyone wins! Code: `{game.secret}`.")
+        elif len(game.history) >= 12:
+            game_finish(game, f"Out of guesses! Code: `{game.secret}`.")
+    elif game.kind == "hangman":
+        if not re.fullmatch(r"[a-z]+", value):
+            raise ValueError("Enter one English letter or a whole word.")
+        if value in game.guesses:
+            raise ValueError("That letter or word has already been guessed.")
+        game.guesses.add(value)
+        answer = game.secret
+        correct = value == answer or (len(value) == 1 and value in answer)
+        if not correct:
+            game.wrong += 1
+        if value == answer or all(c in game.guesses for c in answer):
+            game_finish(game, f"Everyone wins! {game_user(uid)} completed **{answer}**.")
+        elif game.wrong >= 6:
+            game_finish(game, f"Out of guesses! The word was **{answer}**.")
+        event = f"{game_user(uid)} made a {'correct' if correct else 'wrong'} guess."
+    elif game.kind == "checkers":
+        event = game_checkers_move(game, uid, value)
+    elif game.kind == "hex":
+        i = game_grid_index(value, 7)
+        if game.board[i] != ".":
+            raise ValueError("That hex is occupied.")
+        mark = "X" if game.turn == 0 else "O"
+        game.board[i] = mark
+        event = f"{game_user(uid)} placed {mark} at {value.upper()}."
+        if game_hex_won(game.board, mark):
+            game_finish(game, f"{game_user(uid)} wins by connecting both sides!")
+    elif game.kind == "battleship":
+        i = game_grid_index(value, 6)
+        opponent = game.players[1 - game.turn]
+        shots = game.shots[opponent]
+        if i in shots:
+            raise ValueError("That square has already been targeted.")
+        shots.add(i)
+        hit = next((ship for ship in game.fleets[opponent] if i in ship), None)
+        event = f"{game_user(uid)} fired at {value.upper()}: " + ("miss." if hit is None else "hit!")
+        if hit is not None and hit <= shots:
+            event += f" Sunk a ship of length {len(hit)}!"
+        if all(ship <= shots for ship in game.fleets[opponent]):
+            game_finish(game, f"{game_user(uid)} wins: all opposing ships sunk!")
+    elif game.kind == "dots_boxes":
+        squares = re.split(r"[\s,>\-]+", value)
+        if len(squares) != 2:
+            raise ValueError("Choose two adjacent dots, e.g. A1 B1.")
+        a, b = sorted(game_grid_index(s, 4) for s in squares)
+        if abs(a//4 - b//4) + abs(a%4 - b%4) != 1:
+            raise ValueError("Dots must be horizontally or vertically adjacent.")
+        if (a,b) in game.edges:
+            raise ValueError("That edge is already drawn.")
+        game.edges.add((a,b))
+        gained = 0
+        for r in range(3):
+            for c in range(3):
+                i = r*3+c
+                if game.board[i] == "." and game_box_edges(r,c) <= game.edges:
+                    game.board[i] = "X" if game.turn == 0 else "O"
+                    gained += 1
+        game.scores[uid] += gained
+        event = f"{game_user(uid)} drew {value.upper()}."
+        if gained:
+            event += f" Closed {gained} box(es)!"
+            if "." not in game.board:
+                game_score_finish(game)
+            else:
+                event += " Play again."
+                game_touch(game)
+            return event, False
+    elif game.kind == "pig":
+        if value == "roll":
+            roll = secrets.randbelow(6) + 1
+            if roll == 1:
+                game.unbanked = 0
+                event = f"{game_user(uid)} rolled 1 and lost unbanked points."
+            else:
+                game.unbanked += roll
+                game_touch(game)
+                return f"{game_user(uid)} rolled {roll}. Roll again or hold.", False
+        elif value == "hold" and game.unbanked:
+            game.scores[uid] += game.unbanked
+            event = f"{game_user(uid)} banked {game.unbanked} points."
+            game.unbanked = 0
+            if game.scores[uid] >= 50:
+                game_finish(game, f"{game_user(uid)} wins with {game.scores[uid]} points!")
+        else:
+            raise ValueError("Enter roll, or hold when you have unbanked points.")
+    elif game.kind == "fizzbuzz":
+        if not re.fullmatch(r"(?:fizz|buzz|fizzbuzz|[0-9]{1,2})", value.replace(" ", "")):
+            raise ValueError("Enter fizz, buzz, fizzbuzz, or a number.")
+        correct = game_fizz_answer(game.total)
+        if value.replace(" ", "") == correct:
+            game.scores[uid] += 1
+            event = f"Correct! {game_user(uid)} earns 1 point."
+        else:
+            event = f"Incorrect! The answer was **{correct}**."
+        game.total += 1
+        if game.total > 30:
+            game_score_finish(game)
+    elif game.kind == "guess_number":
+        if not re.fullmatch(r"[0-9]{1,3}", value):
+            raise ValueError("Enter an integer from 1 to 100.")
+        guess, target = int(value), int(game.secret)
+        if not game.low <= guess <= game.high:
+            raise ValueError(f"Choose a number from {game.low} to {game.high}.")
+        if guess == target:
+            game_finish(game, f"{game_user(uid)} wins! The number was **{target}**.")
+            event = "Correct guess!"
+        elif guess < target:
+            game.low = guess + 1
+            event = f"{game_user(uid)} guessed {guess}. Higher!"
+        else:
+            game.high = guess - 1
+            event = f"{game_user(uid)} guessed {guess}. Lower!"
+    else:
+        raise ValueError("Unsupported game type.")
+    if game.phase == "playing":
+        game.turn = (game.turn + 1) % len(game.players)
+        game_touch(game)
+    return event, False
+
+
+def game_prune() -> None:
+    now = time.monotonic()
+    for key, game in list(CHAT_GAMES.items()):
+        ttl = GAME_FINISHED_SECONDS if game.phase == "finished" else GAME_IDLE_SECONDS
+        if now - game.touched >= ttl:
+            CHAT_GAMES.pop(key, None)
+
+
+def game_channel(interaction: discord.Interaction) -> int:
+    if interaction.channel_id is None or (interaction.guild_id is None and not _is_private_channel_interaction(interaction)):
+        raise ValueError("Multiplayer games need a server channel or a DM/group DM with other people.")
+    # Discord can force external-app responses to be ephemeral in servers.
+    # Refuse a shared game there rather than silently starting an invisible lobby.
+    if interaction.guild_id is not None and getattr(interaction.permissions, "use_external_apps", True) is False:
+        guild_installed = getattr(interaction, "is_guild_integration", lambda: False)()
+        if not guild_installed:
+            raise ValueError("This server restricts public external-app responses. Use a guild-installed CALAMITY or another chat.")
+    game_prune()
+    return interaction.channel_id
+
+
+def game_current(interaction: discord.Interaction) -> ChatGame:
+    game = CHAT_GAMES.get(game_channel(interaction))
+    if game is None:
+        raise ValueError("No active game here. Use `/game start`.")
+    return game
+
+
+async def game_reply(interaction: discord.Interaction, text: str, *, private: bool = False) -> None:
+    # Never route a game to a different DM or relay/anonymous response mode.
+    kwargs = {"ephemeral": private, "allowed_mentions": discord.AllowedMentions.none()}
+    if interaction.response.is_done():
+        await interaction.followup.send(text, **kwargs)
+    else:
+        await interaction.response.send_message(text, **kwargs)
+
+
+game_tools = app_commands.Group(
+    name="game", description="Play multiplayer games in this conversation.",
+    allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=False, private_channel=True),
+    allowed_installs=app_commands.AppInstallationType(guild=True, user=True),
+)
+async def game_kind_autocomplete(interaction: discord.Interaction, current: str):
+    return [app_commands.Choice(name=GAME_RULES[kind][0], value=kind) for kind in game_match_kinds(current)]
+
+
+@game_tools.command(name="list", description="List multiplayer games and their rules.")
+@app_commands.choices(category=[app_commands.Choice(name="All games", value="all"), app_commands.Choice(name="Cryptography", value="crypto")])
+async def game_list_command(interaction: discord.Interaction, page: app_commands.Range[int, 1, 100] = 1, category: str = "all"):
+    if category not in {"all", "crypto"}:
+        raise ValueError("Choose all or crypto.")
+    entries = [rules for kind, rules in GAME_RULES.items() if category == "all" or kind in GAME_CRYPTO_TYPES]
+    per_page = 7
+    total = (len(entries) + per_page - 1) // per_page
+    if page > total:
+        raise ValueError(f"Choose a page from 1 to {total}.")
+    title_prefix = "cryptography games" if category == "crypto" else "multiplayer games"
+    text = f"**{len(entries)} {title_prefix} ({page}/{total})**\n" + "\n".join(
+        f"**{title}** (2–{capacity} players): {rules}" if capacity > 2 else f"**{title}** (2 players): {rules}"
+        for title, capacity, rules in entries[(page - 1) * per_page:page * per_page]
+    )
+    await game_reply(interaction, text + "\nStart with `/game start`. Game state is public regardless of /response mode.", private=True)
+
+
+@game_tools.command(name="start", description="Open a public game lobby in this chat.")
+@app_commands.autocomplete(game=game_kind_autocomplete)
+@app_commands.describe(game="Choose a game", rounds="Rounds for quiz and race games (3–10)")
+async def game_start_command(interaction: discord.Interaction, game: str = "tic_tac_toe", rounds: app_commands.Range[int, 3, 10] = 5):
+    channel = game_channel(interaction)
+    game = game_resolve_kind(game)
+    old = CHAT_GAMES.get(channel)
+    if old is not None and old.phase != "finished":
+        raise ValueError("A game already exists in this chat. Join it or ask its host to end it.")
+    if old is None and len(CHAT_GAMES) >= GAME_MAX_SESSIONS:
+        raise ValueError("Too many active games. Try again after an inactive game expires.")
+    state = ChatGame(game, interaction.user.id, [interaction.user.id], rounds=rounds)
+    CHAT_GAMES[channel] = state
+    await game_reply(interaction, game_render(state))
+
+
+@game_tools.command(name="join", description="Join the multiplayer lobby in this chat.")
+async def game_join_command(interaction: discord.Interaction):
+    state = game_current(interaction)
+    uid = interaction.user.id
+    if state.phase != "lobby":
+        raise ValueError("This game has already started or ended.")
+    if uid in state.players:
+        raise ValueError("You have already joined.")
+    if len(state.players) >= GAME_RULES[state.kind][1]:
+        raise ValueError("The lobby is full.")
+    state.players.append(uid)
+    game_touch(state)
+    await game_reply(interaction, game_render(state))
+
+
+@game_tools.command(name="begin", description="Start the game once at least two players have joined.")
+async def game_begin_command(interaction: discord.Interaction):
+    state = game_current(interaction)
+    if interaction.user.id != state.host:
+        raise ValueError("Only the host can begin the game.")
+    game_begin_state(state)
+    await game_reply(interaction, game_render(state))
+
+
+@game_tools.command(name="move", description="Play a move, answer a question, or make a guess.")
+@app_commands.describe(value="Square, column, answer, guess, or rock/paper/scissors", round_number="Optional round number to reject stale answers", update="Optional board update number to reject stale moves")
+async def game_move_command(interaction: discord.Interaction, value: app_commands.Range[str, 1, 100], round_number: Optional[int] = None, update: Optional[int] = None):
+    if round_number is not None and not 1 <= round_number <= 10:
+        raise ValueError("Round number must be from 1 to 10.")
+    state = game_current(interaction)
+    event, private = game_apply_move(state, interaction.user.id, value, round_number, update)
+    await game_reply(interaction, event if private else event + "\n\n" + game_render(state), private=private)
+
+
+@game_tools.command(name="status", description="Show the current board, lobby or scores in this chat.")
+async def game_status_command(interaction: discord.Interaction):
+    state = game_current(interaction)
+    await game_reply(interaction, game_render(state), private=True)
+
+
+@game_tools.command(name="skip", description="Host: skip a stalled quiz or race round.")
+async def game_skip_command(interaction: discord.Interaction):
+    state = game_current(interaction)
+    if state.host != interaction.user.id or state.phase != "playing" or state.kind not in GAME_RACE_TYPES:
+        raise ValueError("Only the host can skip an active quiz or race round.")
+    answer = game_answer_label(state)
+    game_advance_race(state)
+    game_touch(state)
+    await game_reply(interaction, f"Round skipped. Answer: **{answer}**.\n\n" + game_render(state))
+
+
+@game_tools.command(name="leave", description="Leave a lobby, or forfeit an ongoing game.")
+async def game_leave_command(interaction: discord.Interaction):
+    channel = game_channel(interaction)
+    state = game_current(interaction)
+    uid = interaction.user.id
+    if state.phase == "finished" or uid not in state.players:
+        raise ValueError("You are not in an active game.")
+    if state.phase == "playing" and len(state.players) == 2:
+        other = next(p for p in state.players if p != uid)
+        game_finish(state, f"{game_user(uid)} left. {game_user(other)} wins by forfeit." if state.kind not in GAME_COOPERATIVE_TYPES else "Game ended: not enough players.")
+        await game_reply(interaction, game_render(state))
+        return
+    old_turn = state.players[state.turn] if state.phase == "playing" else None
+    if state.kind == "pig" and uid == old_turn:
+        state.unbanked = 0
+    old_index = state.players.index(uid)
+    state.players.remove(uid)
+    if not state.players:
+        CHAT_GAMES.pop(channel, None)
+        await game_reply(interaction, "Lobby closed: all players left.")
+        return
+    if state.host == uid:
+        state.host = state.players[0]
+    state.scores.pop(uid, None)
+    state.attempted.discard(uid)
+    state.locked.pop(uid, None)
+    state.turn = state.players.index(old_turn) if old_turn in state.players else old_index % len(state.players)
+    event = f"{game_user(uid)} left the game."
+    if state.phase == "playing" and state.kind in GAME_RACE_TYPES and len(state.attempted) == len(state.players):
+        event += f" Round ended. Answer: **{game_answer_label(state)}**."
+        game_advance_race(state)
+    game_touch(state)
+    await game_reply(interaction, event + "\n\n" + game_render(state))
+
+
+@game_tools.command(name="end", description="Close the game. Only the host or channel moderators can do this.")
+async def game_end_command(interaction: discord.Interaction):
+    channel = game_channel(interaction)
+    state = game_current(interaction)
+    moderator = interaction.guild_id is not None and interaction.permissions.manage_messages
+    if state.host != interaction.user.id and not moderator:
+        raise ValueError("Only the host or a channel moderator can close the game.")
+    CHAT_GAMES.pop(channel, None)
+    await game_reply(interaction, "Game closed.")
+
+
+def game_rematch_state(state: ChatGame, uid: int) -> ChatGame:
+    if state.phase != "finished" or state.host != uid:
+        raise ValueError("Only the host can open a rematch after the game ends.")
+    # Other players opt in again rather than being enrolled automatically.
+    return ChatGame(state.kind, uid, [uid], rounds=state.rounds)
+
+
+def game_remove_lobby_player(state: ChatGame, host: int, player: int) -> None:
+    if state.phase != "lobby" or state.host != host:
+        raise ValueError("Only the lobby host can remove a player before the game begins.")
+    if player == host or player not in state.players:
+        raise ValueError("Choose a different player who is currently in the lobby.")
+    state.players.remove(player)
+    game_touch(state)
+
+
+@game_tools.command(name="rematch", description="Host: open a new lobby for the last completed game.")
+async def game_rematch_command(interaction: discord.Interaction):
+    channel = game_channel(interaction)
+    state = game_current(interaction)
+    fresh = game_rematch_state(state, interaction.user.id)
+    CHAT_GAMES[channel] = fresh
+    await game_reply(interaction, "Rematch lobby opened. Join again to play.\n\n" + game_render(fresh))
+
+
+@game_tools.command(name="kick", description="Host: remove a player from the lobby before starting.")
+async def game_kick_command(interaction: discord.Interaction, player: discord.User):
+    state = game_current(interaction)
+    game_remove_lobby_player(state, interaction.user.id, player.id)
+    await game_reply(interaction, game_user(player.id) + " was removed from the lobby.\n\n" + game_render(state))
+
+
+@game_tools.command(name="rules", description="Show the rules for a multiplayer game.")
+@app_commands.autocomplete(game=game_kind_autocomplete)
+async def game_rules_command(interaction: discord.Interaction, game: str = "tic_tac_toe"):
+    game = game_resolve_kind(game)
+    title, capacity, rules = GAME_RULES[game]
+    await game_reply(interaction, f"**{title}** · 2–{capacity} players\n{rules}\nUse `/game start`, `/game join`, `/game begin` and `/game move`.", private=True)
+
+
+@game_tools.command(name="transfer", description="Host: transfer ownership of the lobby or game to another player.")
+async def game_transfer_command(interaction: discord.Interaction, player: discord.User):
+    state = game_current(interaction)
+    if state.host != interaction.user.id or state.phase == "finished":
+        raise ValueError("Only the host of an active game can transfer ownership.")
+    if player.id not in state.players or player.id == state.host:
+        raise ValueError("Choose another player in this game.")
+    state.host = player.id
+    game_touch(state)
+    await game_reply(interaction, f"New host: {game_user(player.id)}.\n\n" + game_render(state))
+
+
+@game_tools.command(name="fleet", description="Show your own Battleship fleet privately.")
+async def game_fleet_command(interaction: discord.Interaction):
+    state = game_current(interaction)
+    uid = interaction.user.id
+    if state.kind != "battleship" or state.phase == "lobby" or uid not in state.fleets:
+        raise ValueError("You need to be a player in a started Battleship game.")
+    await game_reply(interaction, "Your fleet (private):\n" + game_fleet_board(state, uid, own=True) + "\nS = ship, X = hit, o = miss.", private=True)
+
+
+def game_engine_selftest() -> None:
+    def new(kind: str) -> ChatGame:
+        state = ChatGame(kind, 1, [1, 2], rounds=3)
+        game_begin_state(state)
+        return state
+
+    def reject(state: ChatGame, uid: int, value: str, round_no=None) -> None:
+        try:
+            game_apply_move(state, uid, value, round_no)
+        except ValueError:
+            return
+        raise AssertionError(f"Invalid move accepted in {state.kind}")
+
+    state = new("tic_tac_toe")
+    reject(state, 2, "1")
+    reject(state, 3, "1")
+    for uid, move in ((1, "1"), (2, "4"), (1, "2"), (2, "5"), (1, "3")):
+        game_apply_move(state, uid, move)
+    assert state.phase == "finished" and "<@1>" in state.result
+    state = new("tic_tac_toe")
+    for uid, move in zip((1,2,1,2,1,2,1,2,1), "123546879"):
+        game_apply_move(state, uid, move)
+    assert state.phase == "finished" and state.result.startswith("Draw")
+    state = new("connect_four")
+    for uid, move in ((1, "1"), (2, "2"), (1, "1"), (2, "2"), (1, "1"), (2, "2"), (1, "1")):
+        game_apply_move(state, uid, move)
+    assert state.phase == "finished" and "<@1>" in state.result
+    board = ["."] * 42
+    for r, c in ((5, 0), (4, 1), (3, 2), (2, 3)):
+        board[r * 7 + c] = "X"
+    assert game_line_won(board, 6, 7, 4, "X")
+    assert not game_line_won(board, 6, 7, 4, "O")
+    state = new("rock_paper_scissors")
+    for _ in range(2):
+        event, private = game_apply_move(state, 1, "rock")
+        assert private and "rock" not in event.lower() and "**rock**" not in game_render(state)
+        reject(state, 1, "paper")
+        event, private = game_apply_move(state, 2, "scissors")
+        assert not private and "rock" in event and "scissors" in event
+    assert state.phase == "finished" and state.scores[1] == 2
+    for kind in sorted(GAME_RACE_TYPES):
+        state = new(kind)
+        reject(state, 1, state.secret, 2)
+        for rnd in range(1, 4):
+            answer = state.secret
+            game_apply_move(state, 1, answer, rnd)
+        assert state.phase == "finished" and state.scores[1] == 3
+    state = new("trivia")
+    wrong = next(str(n) for n in range(1, 5) if str(n) != state.secret)
+    assert game_apply_move(state, 1, wrong)[1]
+    reject(state, 1, state.secret)
+    game_apply_move(state, 2, wrong)
+    assert state.round_no == 2 and not state.attempted
+    state = new("hangman")
+    state.secret = "apple"
+    for uid, value in ((1, "a"), (2, "p"), (1, "l"), (2, "e")):
+        game_apply_move(state, uid, value)
+    assert state.phase == "finished" and "Everyone wins" in state.result
+    state = new("hangman")
+    state.secret = "apple"
+    for uid, value in zip((1, 2, 1, 2, 1, 2), "bcdfgh"):
+        game_apply_move(state, uid, value)
+    assert state.phase == "finished" and "Out of guesses" in state.result
+    state = new("guess_number")
+    state.secret = "42"
+    game_apply_move(state, 1, "50")
+    game_apply_move(state, 2, "20")
+    assert (state.low, state.high) == (21, 49)
+    reject(state, 1, "50")
+    game_apply_move(state, 1, "42")
+    assert state.phase == "finished" and "42" in state.result
+
+    state = new("gomoku")
+    reject(state, 1, "J1")
+    for i in range(1, 6):
+        game_apply_move(state, 1, f"A{i}")
+        if i < 5:
+            game_apply_move(state, 2, f"B{i}")
+    assert state.phase == "finished" and "<@1>" in state.result
+    state = new("reversi")
+    assert len(game_reversi_moves(state.board, "X")) == 4
+    reject(state, 1, "A1")
+    move = game_reversi_moves(state.board, "X")[0]
+    game_apply_move(state, 1, game_grid_label(move, 8))
+    assert state.board.count("X") == 4 and state.board.count("O") == 1
+    while state.phase == "playing":
+        legal = game_reversi_moves(state.board, "X" if state.turn == 0 else "O")
+        assert legal
+        game_apply_move(state, state.players[state.turn], game_grid_label(secrets.choice(legal), 8))
+    state = new("nim")
+    reject(state, 1, "1 4")
+    for uid, value in ((1, "1 3"), (2, "2 5"), (1, "3 7")):
+        game_apply_move(state, uid, value)
+    assert state.phase == "finished" and "<@1>" in state.result
+    state = new("take_21")
+    for _ in range(7):
+        game_apply_move(state, state.players[state.turn], "3")
+    assert state.total == 21 and state.phase == "finished"
+    state = new("memory")
+    assert collections.Counter(state.board) == collections.Counter("ABCDEFGH" * 2)
+    reject(state, 1, "1 1")
+    a, b = next((a, b) for a in range(16) for b in range(a+1, 16) if state.board[a] != state.board[b])
+    game_apply_move(state, 1, f"{a+1} {b+1}")
+    assert state.turn == 1 and not state.matched
+    for mark in "ABCDEFGH":
+        a, b = [i+1 for i, c in enumerate(state.board) if c == mark]
+        game_apply_move(state, 2, f"{a} {b}")
+    assert state.phase == "finished" and state.scores[2] == 8
+    state = new("dice_race")
+    reject(state, 1, "6")
+    for _ in range(60):
+        if state.phase != "playing":
+            break
+        uid = state.players[state.turn]
+        before = state.scores[uid]
+        game_apply_move(state, uid, "roll")
+        assert 1 <= state.scores[uid] - before <= 6
+    assert state.phase == "finished" and max(state.scores.values()) >= 30
+    assert game_mastermind_feedback("1122", "2211") == (0, 4)
+    assert game_mastermind_feedback("1122", "1111") == (2, 0)
+    state = new("mastermind")
+    state.secret = "1122"
+    reject(state, 1, "1237")
+    game_apply_move(state, 1, "2211")
+    assert "0 exact, 4 misplaced" in game_render(state)
+    game_apply_move(state, 2, "1122")
+    assert state.phase == "finished" and "Everyone wins" in state.result
+    assert len(GAME_RULES) == 50
+    assert len(GAME_CRYPTO_TYPES) == 19
+    assert set(game_match_kinds("crypto")) == GAME_CRYPTO_TYPES
+    assert len(GAME_CRYPTO_QUIZ) >= 10
+    for a, b, c, d in GAME_CRYPTO_MATRICES:
+        assert math.gcd(a * d - b * c, 26) == 1
+    # Each new game supports a full ten-round match, including stale moves
+    # and failed answers. Correct answers never depend on an external API.
+    for kind in sorted(GAME_CRYPTO_TYPES):
+        state = ChatGame(kind, 1, [1, 2, 3], rounds=10)
+        game_begin_state(state)
+        for rnd in range(1, 11):
+            assert state.round_no == rnd and state.secret and state.prompt
+            assert len(game_render(state)) <= 2000
+            reject(state, 1, state.secret, rnd + 1)
+            if kind in GAME_QUIZ_TYPES:
+                wrong = next(str(n) for n in range(1, 5) if str(n) != state.secret)
+            elif kind in GAME_INTEGER_TYPES:
+                wrong = str(int(state.secret) + 1)
+            else:
+                wrong = "notaword"
+            assert game_apply_move(state, 2, wrong, rnd)[1]
+            reject(state, 2, state.secret, rnd)
+            game_apply_move(state, 3, state.secret.upper(), rnd)
+        assert state.phase == "finished" and state.scores[3] == 10
+    assert len(game_match_kinds("")) == 25
+    assert all(kind in game_match_kinds(GAME_RULES[kind][0]) for kind in GAME_RULES)
+    assert game_resolve_kind("Othello") == "reversi"
+    assert game_roman(944) == "CMXLIV"
+    state = new("checkers")
+    assert state.board.count("x") == state.board.count("o") == 12
+    reject(state, 1, "A1 B2")
+    state.board = ["."] * 64
+    for square, piece in (("a6", "x"), ("b5", "o"), ("d3", "o")):
+        state.board[game_grid_index(square, 8)] = piece
+    before = state.board.copy()
+    reject(state, 1, "A6 C4")
+    assert state.board == before
+    game_apply_move(state, 1, "A6 C4 E2")
+    assert state.phase == "finished" and "<@1>" in state.result
+    state = new("checkers")
+    game_apply_move(state, 1, "A6 B5")
+    game_apply_move(state, 2, "B3 A4")
+    assert state.turn == 0
+    state.board = ["."] * 64
+    for square, piece in (("c2", "x"), ("h7", "o")):
+        state.board[game_grid_index(square, 8)] = piece
+    game_apply_move(state, 1, "C2 B1")
+    assert state.board[game_grid_index("b1", 8)] == "X"
+    state = new("hex")
+    for r in range(1, 8):
+        game_apply_move(state, 1, f"A{r}")
+        if r < 7:
+            game_apply_move(state, 2, f"G{r}")
+    assert state.phase == "finished" and "<@1>" in state.result
+    state = new("battleship")
+    assert all(len(set().union(*fleet)) == 7 for fleet in state.fleets.values())
+    assert "S" not in game_fleet_board(state, 1)
+    assert game_fleet_board(state, 1, own=True).count("S") == 7
+    targets = sorted(set().union(*state.fleets[2]))
+    misses = sorted(set(range(36)) - set().union(*state.fleets[1]))
+    for n, i in enumerate(targets):
+        game_apply_move(state, 1, game_grid_label(i, 6))
+        if n < 6:
+            game_apply_move(state, 2, game_grid_label(misses[n], 6))
+    assert state.phase == "finished" and "<@1>" in state.result
+    state = new("dots_boxes")
+    for move in ("A1 B1", "A1 A2", "A2 B2", "B1 B2"):
+        game_apply_move(state, state.players[state.turn], move)
+    assert state.scores[2] == 1 and state.turn == 1
+    reject(state, 2, "A1 B1")
+    for r in range(4):
+        for c in range(4):
+            a = r*4+c
+            for b in ([a+1] if c < 3 else []) + ([a+4] if r < 3 else []):
+                if (a,b) not in state.edges:
+                    game_apply_move(state, state.players[state.turn], game_grid_label(a,4)+" "+game_grid_label(b,4))
+    assert state.phase == "finished" and sum(state.scores.values()) == 9
+    state = new("pig")
+    reject(state, 1, "hold")
+    game_apply_move(state, 1, "roll")
+    assert (state.turn == 1 and state.unbanked == 0) or (state.turn == 0 and 2 <= state.unbanked <= 6)
+    state = new("pig")
+    state.scores[1] = 49
+    state.unbanked = 2
+    game_apply_move(state, 1, "hold")
+    assert state.phase == "finished" and state.scores[1] == 51
+    state = new("fizzbuzz")
+    for n in range(1,31):
+        game_apply_move(state, state.players[state.turn], game_fizz_answer(n))
+    assert state.phase == "finished" and sum(state.scores.values()) == 30
+    # Regression: stale moves cannot change a board; rematches have fresh IDs.
+    state = new("tic_tac_toe")
+    revision = state.revision
+    game_apply_move(state, 1, "1", expected_revision=revision)
+    try:
+        game_apply_move(state, 2, "2", expected_revision=revision)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Stale board revision accepted")
+    assert state.board[1] == "."
+    game_finish(state, "Test finished")
+    fresh = game_rematch_state(state, 1)
+    assert fresh.phase == "lobby" and fresh.players == [1] and fresh.revision > state.revision
+    fresh.players.append(2)
+    game_remove_lobby_player(fresh, 1, 2)
+    assert fresh.players == [1]
+
+
+@game_tools.command(name="activity", description="Launch the CALAMITY multiplayer Activity inside Discord.")
+async def launch_game_activity(interaction: discord.Interaction):
+    if bot.activity_service is None:
+        await interaction.response.send_message("The Activity server is not running. Ask the developer to configure it.", ephemeral=True)
+        return
+    await interaction.response.launch_activity()
+
+
+bot.tree.add_command(game_tools)
+
+
+# ============================================================
 # INTERNAL SELF-TESTS
 # ============================================================
 
@@ -9745,10 +12598,56 @@ def run_internal_selftests() -> list[tuple[str, bool, str]]:
     test("Caesar round-trip", lambda: (_ for _ in ()).throw(AssertionError()) if caesar_cipher(caesar_cipher("Attack at dawn!", 11), 11, True) != "Attack at dawn!" else None)
     test("Vigenere round-trip", lambda: (_ for _ in ()).throw(AssertionError()) if vigenere_cipher(vigenere_cipher("ATTACKATDAWN", "LEMON"), "LEMON", True) != "ATTACKATDAWN" else None)
     test("Atbash reciprocal", lambda: (_ for _ in ()).throw(AssertionError()) if atbash_cipher(atbash_cipher("Abc XYZ")) != "Abc XYZ" else None)
+    test("Rail Fence round-trip", lambda: (_ for _ in ()).throw(AssertionError()) if rail_fence(rail_fence("WEAREDISCOVERED", 3), 3, True) != "WEAREDISCOVERED" else None)
+    test("Columnar round-trip", lambda: (_ for _ in ()).throw(AssertionError()) if columnar_decrypt(columnar_encrypt("WEAREDISCOVERED", "ZEBRA"), "ZEBRA") != "WEAREDISCOVERED" else None)
+    test("Playfair round-trip", lambda: (_ for _ in ()).throw(AssertionError()) if playfair_cipher(playfair_cipher("ABCDEFGH", "MONARCHY"), "MONARCHY", True) != "ABCDEFGH" else None)
+    test("Hill 2x2 round-trip", lambda: (_ for _ in ()).throw(AssertionError()) if hill2_cipher(hill2_cipher("TEST", 3, 3, 2, 5), 3, 3, 2, 5, True) != "TEST" else None)
+
+    def enigma_round_trip() -> None:
+        first = EnigmaMachine("M3", ["I", "II", "III"], "B", [1, 1, 1], "AAA", "")
+        encrypted = first.transform("AAAAA")
+        second = EnigmaMachine("M3", ["I", "II", "III"], "B", [1, 1, 1], "AAA", "")
+        if second.transform(encrypted) != "AAAAA":
+            raise AssertionError("Enigma reciprocal transform failed")
+
+    def m209_round_trip() -> None:
+        pins = "A|B|C|D|E|F"
+        lugs = "1-2*5 2-3*5 3-4*5 4-5*4 5-6*4 1-6*4"
+        encrypted = M209Machine(pins, lugs, "AAAAAA").transform("HELLOWORLD")
+        if M209Machine(pins, lugs, "AAAAAA").transform(encrypted) != "HELLOWORLD":
+            raise AssertionError("M-209 reciprocal transform failed")
+
+    def chaocipher_round_trip() -> None:
+        encrypted = chaocipher_cipher("HELLOWORLD")
+        if chaocipher_cipher(encrypted, decrypt=True) != "HELLOWORLD":
+            raise AssertionError("Chaocipher round-trip failed")
+
+    def modified_utf8_validation() -> None:
+        if decode_modified_utf8(b"A\xC0\x80B") != "A\x00B":
+            raise AssertionError("Modified UTF-8 NUL decoding failed")
+        try:
+            decode_modified_utf8(b"\xC2A")
+        except ValueError:
+            return
+        raise AssertionError("Invalid modified UTF-8 continuation byte was accepted")
+
+    test("Enigma reciprocal", enigma_round_trip)
+    test("M-209 reciprocal", m209_round_trip)
+    test("Chaocipher round-trip", chaocipher_round_trip)
+    test("Java modified UTF-8 validation", modified_utf8_validation)
     test("word pool unique", lambda: (_ for _ in ()).throw(AssertionError()) if len({w.casefold() for w in RANDOM_WORDS}) != len(RANDOM_WORDS) else None)
     test("crypto package parser", lambda: (_ for _ in ()).throw(AssertionError()) if parse_crypto_package("TEST.a.b", "TEST", 2) != ["a", "b"] else None)
     test("sound file boundaries", lambda: (_ for _ in ()).throw(AssertionError()) if any(p.is_symlink() or p.stat().st_size > MAX_SOUND_FILE_BYTES for p in get_sound_files()) else None)
     test("command tree limits", lambda: validate_command_tree(bot.tree))
+    test("sound scan depth supports navigator", lambda: (_ for _ in ()).throw(AssertionError("scan depth < 12")) if MAX_SOUND_SCAN_DEPTH < SOUND_NAV_FOLDER_SLOTS else None)
+    test("sound navigator slot count", lambda: (_ for _ in ()).throw(AssertionError("navigator must expose 12 folder slots")) if SOUND_NAV_FOLDER_SLOTS != 12 else None)
+    test("sound folder token", lambda: (_ for _ in ()).throw(AssertionError("invalid folder token")) if not _sound_folder_token("selftest").startswith(_SOUND_FOLDER_TOKEN_PREFIX) else None)
+    test("sound folder selector", lambda: (_ for _ in ()).throw(AssertionError("folder selector helper missing")) if not callable(_resolve_folder_selector) else None)
+    test("voice helper availability", lambda: (_ for _ in ()).throw(AssertionError("voice helpers missing")) if not all(callable(fn) for fn in (get_ffmpeg_executable, get_voice_lock, require_voice_control, get_or_connect_voice)) else None)
+    test("sound catalog limit sane", lambda: (_ for _ in ()).throw(AssertionError("catalog limit too small")) if MAX_SOUND_CATALOG_FILES < 1000 else None)
+    test("sound Opus bitrate safe", lambda: (_ for _ in ()).throw(AssertionError("Opus bitrate outside 16-512 kbps")) if not 16 <= SOUND_OPUS_BITRATE_KBPS <= 512 else None)
+    test("multiplayer game engines (50 games)", game_engine_selftest)
+    test("cipher action defaults are primitives", lambda: (_ for _ in ()).throw(AssertionError("legacy Choice default constant present")) if any(name in globals() for name in ("DEFAULT_ENCRYPT_ACTION", "DEFAULT_QUAGMIRE_VARIANT", "DEFAULT_PURPLE_SIZE")) else None)
     return results
 
 
@@ -9867,6 +12766,16 @@ def startup_self_check(tree: app_commands.CommandTree) -> None:
         problems.append("Script directory is invalid.")
     if not DISCORD_TOKEN:
         problems.append("DISCORD_TOKEN is missing from environment/.env.")
+    if DEV_IDS and not BOT_DEV_PIN:
+        logger.warning("BOT_DEV_PIN is not configured; developer mutation commands that require unlock will remain unavailable")
+    try:
+        if SOUND_NAV_FOLDER_SLOTS != 12:
+            problems.append(f"Sound navigator has {SOUND_NAV_FOLDER_SLOTS} folder slots; expected 12.")
+        token = _sound_folder_token("startup-check")
+        if not token.startswith(_SOUND_FOLDER_TOKEN_PREFIX):
+            problems.append("Sound folder token configuration is inconsistent.")
+    except Exception as exc:
+        problems.append(f"Sound navigator: {type(exc).__name__}: {exc}")
     try:
         validate_command_tree(tree)
     except Exception as exc:
@@ -9912,8 +12821,8 @@ async def global_app_command_error(interaction: discord.Interaction, error: app_
         message = "The command failed unexpectedly."
     try:
         await routed_send(interaction, message, force_private=True)
-    except (discord.HTTPException, discord.NotFound):
-        pass
+    except (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError):
+        logger.debug("Could not send application-command error response", exc_info=True)
 
 
 @bot.event
@@ -9979,6 +12888,12 @@ async def on_ready():
 @bot.event
 async def on_guild_remove(guild: discord.Guild):
     VOICE_LOCKS.pop(guild.id, None)
+    LAST_VOICE_ERRORS.pop(guild.id, None)
+    _SERVER_ANON_CACHE.pop(guild.id, None)
+    # Only clear in-memory cache entries. Persistent server settings remain in
+    # SQLite in case the bot is intentionally reinstalled later.
+    for cache_key in [key for key in _SERVER_SETTING_CACHE if key[0] == guild.id]:
+        _SERVER_SETTING_CACHE.pop(cache_key, None)
 
 
 # ============================================================
